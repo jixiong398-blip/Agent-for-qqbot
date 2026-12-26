@@ -37,3 +37,31 @@ def test_image_lookup_requires_explicit_source_and_stays_scene_bound(tmp_path):
         native_memory.call(config,{'action':'image_sources','route_id':'qq-group-200001','sender_id':'100002','message_type':'group'})
     assert native_memory.call(config,{'action':'image_sources','route_id':'qq-group-200001',
         'sender_id':'100002','message_type':'group','message_id':'not-present'})['sources']==[]
+
+
+def test_media_placeholders_do_not_query_and_automatic_sources_do_not_materialize(tmp_path):
+    assert native_recall._terms('[表情包]') == []
+    assert native_recall._terms('[图片（未解析）]') == []
+    assert native_recall._terms('[动画表情]') == []
+    assert native_recall._terms('@100001 [表情包][图片（未解析）]') == []
+    assert native_recall._terms('[图片（未解析）]看这张照片')
+
+    config={'corpus_db':str(tmp_path/'corpus.db'),'admin_ids':['100001']}
+    route='qq-group-200001'
+    envelope={'route_id':route,'event_id':'old-image','sender_id':'100002','target_id':'200001',
+        'message_type':'group','occurred_at':1000,'text':'rareportrait original drawing',
+        'media':[{'kind':'image','ref':'private-signed-reference'}]}
+    native_memory.record(config, envelope)
+    with native_memory.connect(config) as db:
+        seq=db.execute("SELECT seq FROM messages WHERE route=? AND json_extract(body,'$.event_id')=?",
+                       (route,'old-image')).fetchone()[0]
+        automatic=native_recall.media_sources(db,[route],source_seqs=[seq])
+        assert automatic and automatic[0]['source']=='automatic_candidate'
+        assert automatic[0]['candidate_only'] is True
+        assert automatic[0]['materialize'] is False
+        assert 'media' not in automatic[0]
+        assert automatic[0]['media_sources']==[{'message_id':'old-image','media_index':0,'kind':'image'}]
+
+        explicit=native_recall.media_sources(db,[route],message_id='old-image')
+        assert explicit and explicit[0]['source']=='explicit_recall'
+        assert explicit[0]['media'][0]['ref']=='private-signed-reference'

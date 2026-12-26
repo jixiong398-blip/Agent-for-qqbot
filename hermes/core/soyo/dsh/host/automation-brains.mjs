@@ -21,7 +21,9 @@ export class ScheduledBrains {
   async initialize() {
     this.persona = await readFile(this.config.soul_file, 'utf8');
     if (!this.persona || this.persona.length > 256 * 1024) throw Error('Scheduled role persona is not ready');
-    this.workspace = await this.ctx.workspaceRegistry.create(join(this.config.workspace, 'automation'), `${this.config.character_name || 'Bot'} · 自动化与心跳`);
+    const workspace = join(this.config.workspace, 'automation');
+    await mkdir(workspace, { recursive: true, mode: 0o700 });
+    this.workspace = await this.ctx.workspaceRegistry.create(workspace, `${this.config.character_name || 'Bot'} · 自动化与心跳`);
     await this.workspace.setTitle(`${this.config.character_name || 'Bot'} · 自动化与心跳`);
     const detach = this.brains.registerLane('native-schedule', {
       grant: exec => {

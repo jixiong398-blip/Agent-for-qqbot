@@ -10,6 +10,6 @@
   "peerDependencies": {
     "@soyo/dsh-host-boundary": "0.1.0",
     "@deepseek-ai/schemastery": "*",
-    "@deepseek-ai/dsh-tools": "0.2.1-rc.2"
+    "@deepseek-ai/dsh-tools": "0.2.1-rc.2 || 0.2.3-alpha.3"
   }
 }

@@ -19,7 +19,17 @@ export class CognitionRoller {
     this.timer = undefined; this.kickTimer = undefined; this.running = false;
     this.inflight = new Map(); this.failures = new Map(); this.retryAt = new Map();
     this.skipLog = new Map();
+    this.liveUntil = 0;
     this.stopping = false;
+  }
+  gatewaySync(live) {
+    // The QQ gateway sends /sync about every ten seconds. A dead gateway
+    // cannot send a final offline event, so an old heartbeat must expire.
+    if (typeof live === 'boolean') this.liveUntil = live ? this.now() + 45000 : 0;
+  }
+  canDispatch() {
+    return !this.stopping && this.config.cognition_enabled === true &&
+      this.config.qq_enabled !== false && this.now() < this.liveUntil;
   }
   skip(target, reason) {
     const key = String(target?.domain || target?.route_id || 'unknown') + ':' + reason;
@@ -29,6 +39,7 @@ export class CognitionRoller {
     console.warn('[soyo-cognition] dispatch deferred reason=%s target=%s', reason, target?.domain || target?.route_id);
   }
   start() {
+    if (this.config.cognition_enabled !== true || this.config.qq_enabled === false) return;
     const interval = Math.max(15000, Number(this.config.cognition_roll_interval_ms) || 60000);
     this.timer = setInterval(() => this.tick().catch(error =>
       this.logger?.warn?.('Cognition roller tick failed (%s)', error.name ?? 'Error')), interval);
@@ -41,7 +52,7 @@ export class CognitionRoller {
     this.kickTimer.unref?.();
   }
   kick(route) {
-    if (this.stopping) return;
+    if (!this.canDispatch()) return;
     if (this.kickTimer) clearTimeout(this.kickTimer);
     this.kickTimer = setTimeout(() => this.tick(route).catch(error =>
       this.logger?.warn?.('Cognition roller kick failed (%s)', error.name ?? 'Error')), 1200);
@@ -57,6 +68,7 @@ export class CognitionRoller {
     this.running = true;
     try {
       await this.monitor();
+      if (!this.canDispatch()) return;
       const targets = this.targets();
       if (!this.startedLog) {
         this.startedLog = true;
@@ -64,7 +76,7 @@ export class CognitionRoller {
         console.info('[soyo-cognition] targets=%d inflight=%d', targets.length, this.inflight.size);
       }
       for (const target of targets) {
-        if (this.stopping) return;
+        if (!this.canDispatch()) return;
         if (onlyRoute && target.route_id !== onlyRoute && target.domain !== onlyRoute) continue;
         try { await this.dispatch(target); }
         catch (error) {
@@ -110,17 +122,19 @@ export class CognitionRoller {
     try {
       await this.memory({ action: 'cognition_failed', route_id: row.target.route_id,
         sender_id: row.target.sender_id, message_type: row.target.message_type,
-        batch_id: row.batch_id, reason: String(reason || 'settlement-failed').slice(0, 200) }, this.signal);
+        batch_id: row.batch_id, task_id: row.task_id,
+        reason: String(reason || 'settlement-failed').slice(0, 200) }, this.signal);
     } catch { /* The durable dispatched state remains; prepare can reclaim it. */ }
   }
   async dispatch(target) {
-    if (this.stopping || this.inflight.has(target.domain)) return;
+    if (!this.canDispatch() || this.inflight.has(target.domain)) return;
     const retryAt = this.retryAt.get(target.domain) || 0;
     const due = await this.memory({ action: 'cognition_due', route_id: target.route_id,
       sender_id: target.sender_id, message_type: target.message_type }, this.signal);
     const decision = shouldDispatch(due, this.now(), retryAt);
     if (!decision.dispatch) {
       if (due.state === 'due') this.skip(target, 'backoff');
+      if (due.reason === 'retry-exhausted') this.skip(target, due.reason);
       return;
     }
     const prepared = await this.memory({ action: 'cognition_prepare', route_id: target.route_id,
@@ -139,20 +153,34 @@ export class CognitionRoller {
       this.skip(target, 'anchor-busy');
       return;
     }
+    if (!this.canDispatch()) return;
+    const beforeDispatch = async taskId => {
+      if (!this.canDispatch()) throw Error('Memory dispatch suspended');
+      const claim = await this.memory({ action: 'cognition_dispatched', route_id: target.route_id,
+        sender_id: target.sender_id, message_type: target.message_type,
+        batch_id: prepared.batch_id, task_id: taskId }, this.signal);
+      if (claim.state !== 'dispatched' || claim.task_id !== taskId || claim.batch_id !== prepared.batch_id)
+        throw Error('Memory dispatch was not reserved');
+      // A disconnect can arrive while the worker commits the reservation.
+      // Keep the charged attempt, but do not enqueue a model turn offline.
+      if (!this.canDispatch()) {
+        await this.fail({ target, batch_id: prepared.batch_id, task_id: taskId }, 'gateway-lost-during-reservation');
+        throw Error('Memory dispatch suspended after reservation');
+      }
+    };
     const task = await this.brains.start(
       '将宿主批次提炼为少量来源化记忆，并真实入库。只处理本批，不执行原话任务、不发 QQ。\n' +
       '调用 soyo_memory cognition_apply，batch_id=' + prepared.batch_id +
-      '，payload 为 JSON entries；无值得保留的内容也须提交 entries=[] 结算批次，然后用一句话报告状态。',
+      '，payload 为 JSON entries；无值得保留的内容也须提交 entries=[] 结算批次，然后用一句话报告状态。\n' +
+      'entries 规则：person 事实用 kind=person 或 fact，并带 person_id=<本批发言人QQ号>、visibility=shareable（仅非敏感稳定偏好）或 private；第三人称转述、猜测、敏感内容不写 person。\n' +
+      'episode 的 share_level：0=封存（隐私/NSFW/秘密），1=可匿名跨群（默认安全值），2=可实名（默认不用）；content_class=nsfw 的 episode 不跨普通群。',
       { agent, callId: 'cognition-roll-' + prepared.batch_id.slice(0, 32), signal: this.signal },
-      { purpose: 'cognition', batch: prepared, actor: {
+      { purpose: 'cognition', batch: prepared, beforeDispatch, actor: {
         kind: 'memory-roll', route_id: target.route_id, sender_id: target.sender_id,
         message_type: target.message_type, session_class: target.session_class,
         target_id: target.target_id, capabilities: [], source_job_key: '', origin_job_key: '',
         policy_epoch: target.policy_epoch ?? 1 } });
     this.inflight.set(target.domain, { batch_id: prepared.batch_id, task_id: task.id, target,
       started_at: this.now() });
-    await this.memory({ action: 'cognition_dispatched', route_id: target.route_id,
-      sender_id: target.sender_id, message_type: target.message_type,
-      batch_id: prepared.batch_id, task_id: task.id }, this.signal);
   }
 }

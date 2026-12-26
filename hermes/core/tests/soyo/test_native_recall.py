@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 from soyo.qq import native_memory
@@ -282,6 +283,58 @@ def test_recent_window_keeps_every_provided_turn(tmp_path):
     # The current event is excluded, the other thirteen stay.
     assert len(texts) == 13
     assert texts[0] == "消息0" and texts[-1] == "消息12"
+
+
+def test_private_recall_is_route_bound_and_repairs_legacy_notices_once(tmp_path):
+    config = {**setup(tmp_path), 'account_id': '100099'}
+    peer = 'qq-private-100001'
+    msg = dict(route_id=peer, sender_id='100001', event_id='-123', text='privatefixture',
+               message_type='private', occurred_at=time.time() - 2)
+    native_memory.call(config, {**msg, 'action': 'context'})
+    native_memory.call(config, {**msg, 'action': 'remember', 'key': 'privatefixture', 'value': 'privatefixture'})
+    group, _ = message(config, 'qq-group-123456', '-123', 'publicfixture', time.time())
+    notice = dict(notice_type='friend_recall', user_id=100001, message_id=-123)
+    native_memory.call(config, {**msg, 'action': 'platform_event', 'event': notice})
+    probe = {**msg, 'action': 'context', 'event_id': 'probe', 'readonly': True, 'reply_to': '-123'}
+    result = native_memory.call(config, probe)
+    assert result['reply_context']['state'] == 'recalled'
+    assert not result['memory_surface']['recent'] and not result['memory_surface']['candidates']
+    assert not native_memory.call(config, {**msg, 'action': 'recall', 'query': 'privatefixture'})['facts']
+    assert native_memory.call(config, {**probe, **group})['reply_context']['text'] == 'publicfixture'
+    with sqlite3.connect(config['corpus_db']) as db:
+        db.execute('DELETE FROM message_flags')  # Older workers recorded only the notice.
+    for expected in (1, 0):
+        repaired = native_memory.call(config, {**msg, 'action': 'memory_maintenance'})
+        assert repaired['private_recalls_restored'] == expected
+        assert native_memory.call(config, probe)['reply_context']['state'] == 'recalled'
+
+
+def test_briefing_filters_withdrawn_rows_before_applying_window(tmp_path):
+    config = setup(tmp_path)
+    route = 'qq-group-123456'
+    now = time.time()
+    with native_memory.connect(config) as db:
+        for i in range(121):
+            native_memory.record_in(db, dict(route_id=route, event_id=str(i), sender_id='100002',
+                                             text=str(i), occurred_at=now), config)
+    native_memory.call(config, dict(action='platform_event', route_id=route, sender_id='100002',
+                                    event=dict(notice_type='group_recall', group_id=123456, message_id=120)))
+    result = native_memory.call(config, dict(action='automation_context', route_id='automation', sender_id='100001'))
+    assert [item['text'] for item in result['rows']] == [str(i) for i in range(120)]
+
+
+def test_rare_old_knowledge_and_fact_survive_busy_domain(tmp_path):
+    config = setup(tmp_path)
+    with native_memory.connect(config) as db:
+        db.executemany("INSERT INTO facts VALUES('owner', ?, ?, 'fixture')",
+                       [(f'entry-{i}', 'noise') for i in range(300)] + [('zz-old', 'uniquefixture')])
+        db.executemany("INSERT INTO cognition(id,scope,kind,key,body,status,confidence,salience,sources,revision,model,created_at,updated_at) "
+                       "VALUES(?,'owner','knowledge',?,?,'promoted',1,1,'[]',1,'legacy-import:fixture',0,?)",
+                       [(str(i), f'key-{i}', 'noise' if i else 'x' * 1500 + ' uniquefixture', i) for i in range(301)])
+    result = native_memory.call(config, dict(action='context', route_id='qq-private-100001', sender_id='100001',
+                                             message_type='private', text='uniquefixture', event_id='probe',
+                                             occurred_at=time.time(), readonly=True))
+    assert {item['key'] for item in result['memory_surface']['candidates'] if 'uniquefixture' in item['text']} == {'zz-old', 'key-0'}
 
 
 def test_over_budget_history_folds_into_a_digest_instead_of_disappearing(tmp_path):

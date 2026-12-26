@@ -6,14 +6,18 @@ branch = "main"
 
 [runtime]
 python_minimum = "3.12"
-node_minimum = "22.19.0"
-node_excluded_majors = [23]
+node_minimum = "24.22.3"
+node_excluded_majors = [25]
+node_26_minimum = "26.13.1"
 dsh_package = "@deepseek-ai/dsh"
-dsh_version = "0.2.1-rc.2"
+dsh_version = "0.2.3-alpha.3"
+pi_ai_version = "1.3.0"
+package_manager = "pnpm@11.28.5"
+upstream_lock_sha256 = "bf4326f3ba3ef97e99a2b4b3ee6c772d1e6576b937fb30089c5439ac564644b3"
 inline_repository = "https://github.com/eamars/deepseek-harness.git"
-inline_branch = "asuna/0.2.1-rc.2"
-inline_commit = "5713aab7963851d1a87482058c33c4af0e1c2ff8"
-inline_packages = ["@deepseek-ai/dsh-client-ui-chat", "@deepseek-ai/dsh-client-ui-renderer"]
+inline_branch = "asuna/0.2.3-alpha.3"
+inline_commit = "66866084ca25d67f76571c01122fe993b05dc4c2"
+inline_packages = ["@deepseek-ai/dsh-client-ui-chat", "@deepseek-ai/dsh-client-ui-renderer", "@deepseek-ai/dsh-compaction-basic"]
 
 [defaults]
 management_host = "127.0.0.1"
@@ -36,7 +40,8 @@ npm = "https://registry.npmjs.org"
 pypi = "https://pypi.org/simple"
 
 [live2d_defaults]
-manifest_url = "https://cucumbervpet.sevenvoxel.com/manifest.json"
+# Retain the old field for existing profiles. Models are supplied locally.
+manifest_url = ""
 
 [portable.python]
 version = "3.12.15"

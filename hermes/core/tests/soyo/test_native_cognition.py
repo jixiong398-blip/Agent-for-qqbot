@@ -262,3 +262,24 @@ def test_concurrent_same_intent_creates_one_operator_revision(tmp_path):
     assert sorted(result['duplicate'] for result in results) == [False,True]
     with sqlite3.connect(config['corpus_db']) as db:
         assert db.execute('SELECT COUNT(*) FROM cognition_revisions').fetchone()[0] == 2
+
+
+def test_initialize_upgrades_an_old_cognition_table(tmp_path):
+    """Existing native DBs predate share/person columns; opening one must add them."""
+    path = tmp_path / 'old.db'
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE cognition (
+            id TEXT PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
+            body TEXT NOT NULL, status TEXT NOT NULL, confidence REAL NOT NULL, salience REAL NOT NULL,
+            sources TEXT NOT NULL, revision INTEGER NOT NULL, model TEXT NOT NULL,
+            created_at REAL NOT NULL, updated_at REAL NOT NULL, expires_at REAL NOT NULL DEFAULT 0,
+            last_used REAL NOT NULL DEFAULT 0, uses INTEGER NOT NULL DEFAULT 0, successes INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(scope,kind,key));
+    """)
+    native_cognition.initialize(con)
+    cols = {row[1] for row in con.execute('PRAGMA table_info(cognition)')}
+    assert {'share_level', 'content_class', 'visibility'} <= cols
+    assert con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_surface_log'").fetchone()
+    assert con.execute("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_cognition_episode_share'").fetchone()
+    con.close()

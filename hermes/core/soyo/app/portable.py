@@ -10,8 +10,8 @@ import platform
 import subprocess
 
 from soyo.platform import bootstrap_directory, file_lock, is_link
-from .config import atomic_json, home_path, initialize, read_json
-from .install import require_stopped, select_runtime, source_fingerprint
+from .config import atomic_json, home_path, initialize, read_json, metadata
+from .install import PI_AI_PACKAGE, PI_AI_PATCH_ID, check_node_version, require_stopped, select_runtime, source_fingerprint
 
 
 def relative(root, value):
@@ -90,16 +90,33 @@ def restore_links(root, value):
     if rows: subprocess.run([str(node), '-e', script], input=json.dumps(rows), text=True, check=True)
 
 
+def check_runtime(value):
+    spec = metadata()['runtime']
+    check_node_version(value.get('node_version'))
+    for key in ('dsh_version', 'upstream_lock_sha256', 'package_manager'):
+        if value.get(key) != spec[key]:
+            raise ValueError('Prebuilt runtime mismatch: ' + key)
+    if value.get('upstream_commit') != spec['inline_commit'] or value.get('source_fingerprint') != source_fingerprint():
+        raise ValueError('Prebuilt source or fork mismatch')
+    patches = value.get('native_compat_patches')
+    if (value.get('native_compat_patch_id') != PI_AI_PATCH_ID or not isinstance(patches, list) or len(patches) != 1
+            or not isinstance(patches[0], dict) or patches[0].get('package') != PI_AI_PACKAGE
+            or patches[0].get('version') != spec['pi_ai_version'] or type(patches[0].get('copies')) is not int
+            or patches[0]['copies'] < 1):
+        raise ValueError('Prebuilt SDK patch mismatch')
+
+
 def install(root, home):
     home = home_path(home)
     root, value = manifest(root, Path(home) / 'private' / 'portable-verify-cache.json')
+    check_runtime(value)
     bootstrap_directory(home); initialize(home)
     with file_lock(home / 'run/lifecycle.lock', blocking=False), file_lock(home / 'run/install.lock', blocking=False):
         require_stopped(home); restore_links(root, value)
         runtime = relative(root, value['runtime'])
         receipt = {'directory': str(runtime), 'modules': str(runtime / 'native/node_modules'),
                    'node': str(relative(root, value['node'])), 'cli': str(relative(root, value['cli'])),
-                   'source_fingerprint': source_fingerprint(), 'dsh_version': value['dsh_version'],
+                   'source_fingerprint': value['source_fingerprint'], 'dsh_version': value['dsh_version'],
                    'portable_bundle_id': value['bundle_id'], 'portable_root': str(root), 'prebuilt': True}
         atomic_json(runtime / 'INSTALL_RECEIPT.json', receipt)
         select_runtime(home, receipt)

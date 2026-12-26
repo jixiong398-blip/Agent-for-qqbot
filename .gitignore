@@ -26,7 +26,16 @@ bsk-args.json
 **/node_modules/
 *.bak/
 *.bak.*
-# v0.10.2: Live2D models downloaded via CDN + decrypt_cvpkg.py, not in git
+# Private models, local preferences and retired model-package utilities.
+/3dface/
+/extras/scripts/decrypt_cvpkg.py
+/modules/live2d/download-backend.js
+/modules/live2d/download.html
+/modules/live2d/conf.json
+/modules/live2d/test*.png
+/modules/live2d/downloads/
+/modules/live2d/models/
+/modules/live2d/figure/
 modules/live2d/assets/models/
 modules/live2d/assets/figure/
 # v0.14.3: node runtime in extras/

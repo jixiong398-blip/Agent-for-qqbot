@@ -6,7 +6,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { imageMayGenerate, sceneImagePaths } from './image-policy.mjs';
 import { generateImage, imageGenerationStatus, imageKeyFilePresent, loadReferenceImages } from './image-generation.mjs';
 
-export function registerDrawingTools(scope, { config, current, owner, roots, generated, logger }) {
+export function registerDrawingTools(scope, { config, current, owner, roots, starting, generated, logger }) {
   const output = { schema: { type: 'object', additionalProperties: true }, render: (_a, value) => [{ type: 'text', text: JSON.stringify(value) }] };
   const allowed = trace => imageMayGenerate(config, { owner: owner(trace), envelope: trace.envelope,
     internal: Boolean(trace.internal && !trace.job?.binding?.owner_continuation) });
@@ -24,8 +24,11 @@ export function registerDrawingTools(scope, { config, current, owner, roots, gen
       const mediaRoot = owner(trace) ? config.media_root : join(config.media_root, 'scene-generated',
         createHash('sha256').update(trace.envelope.route_id).digest('hex'));
       await mkdir(mediaRoot, { recursive: true, mode: 0o700 });
+      exec.signal.throwIfAborted();
+      starting?.(trace);
       const result = await generateImage({ config, prompt: args.prompt, size: args.size,
         referenceImages: loaded.images, mediaRoot, signal: exec.signal, logger });
+      exec.signal.throwIfAborted();
       if (result.state === 'created') {
         trace.image_paths ??= new Set();
         trace.image_paths.add(await realpath(result.path));

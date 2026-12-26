@@ -20,6 +20,62 @@ def test_modified_prebuilt_bytes_are_refused_before_any_install(tmp_path):
     with pytest.raises(ValueError,match='modified'):portable.manifest(tmp_path)
 
 
+def test_prebuilt_install_checks_fork_source_and_sdk_before_selection(monkeypatch):
+    spec = portable.metadata()['runtime']
+    monkeypatch.setattr(portable, 'source_fingerprint', lambda: 'fixture')
+    patch = dict(package=portable.PI_AI_PACKAGE, version=spec['pi_ai_version'], copies=3)
+    value = dict(dsh_version=spec['dsh_version'], upstream_commit=spec['inline_commit'], node_version='v24.22.3',
+                 package_manager=spec['package_manager'], upstream_lock_sha256=spec['upstream_lock_sha256'],
+                 source_fingerprint='fixture', native_compat_patch_id=portable.PI_AI_PATCH_ID, native_compat_patches=[patch])
+    portable.check_runtime(value)
+    for key in value.keys() - {'node_version'}:
+        with pytest.raises(ValueError, match='mismatch'):
+            portable.check_runtime({**value, key: 'stale'})
+    for version in ('v24.22.2', 'v25.10.0', 'v26.13.0', 'v26.13.1-rc.0', None):
+        with pytest.raises(ValueError, match='Node.js'):
+            portable.check_runtime({**value, 'node_version': version})
+    for version in ('v24.22.3', 'v26.13.1', 'v27.0.0'):
+        portable.check_runtime({**value, 'node_version': version})
+    for changed in ({'copies': 0}, {'version': '1.1.0'}, {'package': 'different'}):
+        with pytest.raises(ValueError, match='SDK'):
+            portable.check_runtime({**value, 'native_compat_patches': [{**patch, **changed}]})
+
+
+def test_only_declared_optional_macos_link_may_be_absent_on_windows_linux(tmp_path, monkeypatch):
+    import sys
+    from soyo.platform import directory_link, remove_directory_link
+    if sys.platform not in {'win32', 'linux'}:
+        pytest.skip('platform-specific deployment')
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / 'extras/scripts'))
+    from build_portable import ClosureExport
+    modules = tmp_path / 'runtime/node_modules'
+    scope = modules / '.pnpm/pkg/node_modules/@deepseek-ai'
+    owner = scope / 'dsh-cua-mcp'
+    owner.mkdir(parents=True)
+    target = tmp_path / 'runtime/absent'
+    link = scope / 'dsh-cua-macos'
+    target.mkdir(); directory_link(target, link); target.rmdir()
+    try:
+        manifest = owner / 'package.json'
+        data = {'name': '@deepseek-ai/dsh-cua-mcp'}
+        manifest.write_text(json.dumps(data))
+        exporter = ClosureExport(modules, tmp_path / 'bundle', tmp_path / 'runtime')
+        with pytest.raises(ValueError, match='Undeclared'):
+            exporter.export()
+        data['optionalDependencies'] = {'@deepseek-ai/dsh-cua-macos': 'workspace:*'}
+        manifest.write_text(json.dumps(data))
+        assert exporter.export() == []
+        other = scope / 'dsh-required'
+        target.mkdir(); directory_link(target, other); target.rmdir()
+        try:
+            with pytest.raises(ValueError, match='Missing native dependency'):
+                exporter.export()
+        finally:
+            remove_directory_link(other)
+    finally:
+        remove_directory_link(link)
+
+
 @pytest.mark.parametrize('prefix', [b'C:\\Users\\fixture\\build\\upstream\\', b'/home/fixture/build/upstream/'])
 def test_prebuilt_normalizes_only_generated_region_comments(prefix,monkeypatch):
     import importlib.util
@@ -31,6 +87,28 @@ def test_prebuilt_normalizes_only_generated_region_comments(prefix,monkeypatch):
     data=notice+b'\t//#region \\0dsh-css:'+prefix+b'packages/a.css.mjs\n'+code
     result=module.normalize_build_regions(data)
     assert result==notice+b'\t//#region \\0dsh-css:dsh-source/packages/a.css.mjs\n'+code
+
+
+def test_prebuilt_omits_nonportable_pip_launchers_but_keeps_libraries(tmp_path, monkeypatch):
+    import sys
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / 'extras/scripts'))
+    from build_portable import omit_target_launchers
+    site = tmp_path / 'site-packages'
+    scripts = site / 'bin'; scripts.mkdir(parents=True)
+    record = site / 'sample.dist-info/RECORD'; record.parent.mkdir()
+    library = site / 'sample.py'; library.write_text('value = 2')
+    kept = 'sample.py,,9\nsample.dist-info/RECORD,,\n'
+    record.write_text('../../bin/cli.exe,,10\n../../bin/cli,,8\n' + kept)
+    for name in ('cli', 'cli.exe', 'untracked'):
+        (scripts / name).write_bytes(b'#!fixture-build-interpreter')
+    original = record.read_bytes()
+    with pytest.raises(ValueError, match='unrecorded'):
+        omit_target_launchers(site)
+    assert record.read_bytes() == original and len(list(scripts.iterdir())) == 3
+    (scripts / 'untracked').unlink()
+    omit_target_launchers(site)
+    omit_target_launchers(site)
+    assert not scripts.exists() and record.read_text() == kept and library.read_text() == 'value = 2'
 
 
 def test_source_package_keeps_local_imports_of_shipped_javascript_tests(monkeypatch):
@@ -51,6 +129,11 @@ def test_source_package_keeps_local_imports_of_shipped_javascript_tests(monkeypa
             if not target.is_file() or not module.allowed(relative):
                 missing.append((name, relative))
     assert not missing, f'Shipped tests have missing source package dependencies: {missing}'
+    for script in ['retry_cognition_batch.py', 'bangear_sync.py', 'sync_bandori.py']:
+        path = 'hermes/core/scripts/' + script
+        assert (root / path).is_file() and module.allowed(path)
+    for private in ['bandori_sync.py', 'qq_gateway_watchdog.py', 'repair_action_catalog.mjs', 'tailscale_loopback_proxy.mjs']:
+        assert not module.allowed('hermes/core/scripts/' + private)
 
 
 def test_prebuilt_keeps_napcat_original_license_and_reviewed_source_notices(tmp_path, monkeypatch):

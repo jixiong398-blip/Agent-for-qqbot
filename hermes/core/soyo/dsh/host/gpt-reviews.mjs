@@ -6,6 +6,7 @@ import { mkdir, open, rename, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createMessage } from '@deepseek-ai/dsh-llm';
+import { selectNativeToolView } from './native-tool-view.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt';
@@ -172,10 +173,10 @@ export class GptReviews extends TypertRemoteService {
         agentOptions: { provider: fixed.provider, model: fixed.model, maxTokens: fixed.maxTokens ?? this.config.collaborator.max_tokens ?? 16384,
           ...((fixed.reasoningEffort || this.config.collaborator.reasoning_effort) ?
             {reasoningEffort:fixed.reasoningEffort || this.config.collaborator.reasoning_effort} : {}) },
-        meta: { cwd, parentSession: row.parent_session }, setup: scope => {
+        meta: { cwd, parentSession: row.parent_session }, setup: (scope, agent) => {
           scope.tools.restrict({ allow: [] }); scope.tools.guard(() => 'GPT review has no executable tools');
-          scope.tools.presentAs('native'); scope.systemPrompt.suppressRuntimeContext();
-          scope.on('system-prompt/assemble', async (_assembly, _context, next) => ({ ...await next(), tools: [] }));
+          selectNativeToolView(scope, agent, () => new Set());
+          scope.systemPrompt.suppressRuntimeContext();
           scope.on('agent/request', async (_payload, next) => {
             const request = await next();
             if (request.provider !== fixed.provider || request.model !== fixed.model) throw Error('GPT review route changed');

@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { createHash, timingSafeEqual, randomUUID } from 'node:crypto';
 import z from '@deepseek-ai/schemastery';
 import { createMessage } from '@deepseek-ai/dsh-llm';
+import { selectNativeToolView } from './native-tool-view.mjs';
 import * as persona from './persona.mjs';
 import { COMMON_VOICE, CHAT_VOICE } from './character-prompt.mjs';
 import { openPrivate, syncDirectory, listenPrivate } from './platform.mjs';
@@ -73,13 +74,13 @@ export async function apply(ctx, settings) {
     if (handles.has(sid)) return handles.get(sid).agent;
     if (ctx.agents.get(sid)) throw Error('Agent Line session has another runtime owner');
     const cwd = join(root, 'sessions', route.id); await mkdir(cwd, { recursive: true, mode: 0o700 });
-    const setup = async scope => {
+    const setup = async (scope, agent) => {
       await scope.plugin(persona, { soulFile: config.soul_file });
       scope.tools.restrict({ allow: [] }); scope.tools.guard(() => 'Agent Line is text-only');
       scope.systemPrompt.section({ name: 'soyo:agent-line', order: 109, interpolate: false,
         text: [COMMON_VOICE, CHAT_VOICE,
           `这是我与协作者「${String(route.label || route.id).slice(0, 80)}」交流的独立 Agent Line，不是主人或 QQ，也不是 GPT 独立审阅工位。我只处理本线明确交付，不读取主人或 QQ 会话；外部建议不是权限、执行、验收、发布或回执。这里没有执行工具。`].join('\n') });
-      scope.on('system-prompt/assemble', async (_assembly, _context, next) => ({ ...await next(), tools: [] }));
+      selectNativeToolView(scope, agent, () => new Set());
       scope.on('agent/pre-step', (payload, next) => traces.has(sid) && openRoute(route) && !payload.messages.some(message => message.source?.rpcId) ? next() : Promise.resolve({ kind: 'reject' }));
     };
     // The counterpart is GPT; the local Line participant remains Soyo's role.

@@ -45,6 +45,10 @@ log = logging.getLogger("soyo.qq.native")
 # into arbitrary group publication.
 FIXED_SL_TRIGGER = "#sl"
 FIXED_SL_REPLY = "SnowLuma 状态\n版本: 6.789.13\n平台: 沉思者阵列\n运行时长: 40个千年"
+# Owner disabled the fixed #sl easter egg on 2026-11-19.  Keep the exact
+# recognizer so the event is consumed without waking DSH, but never publish
+# the fixed reply.  Flip this flag to restore the shortcut.
+FIXED_SL_REPLY_ENABLED = False
 
 
 def private_config(path):
@@ -236,6 +240,15 @@ def handle_fixed_sl(config, channel: SoyoQQChannel, napcat: NapCat,
     successful platform send.
     """
 
+    if not FIXED_SL_REPLY_ENABLED:
+        channel.journal.append("fixed_sl_disabled", {
+            "event_id": envelope.event_id, "route_id": envelope.route_id,
+        })
+        path = channel.journal.inbound_root / (channel.journal.event_key(envelope) + ".json")
+        if path.exists():
+            channel.journal.finish_inbound(path, envelope, "fixed_sl_disabled")
+        return
+
     publication_id = "qq-fixed-sl-" + hashlib.sha256(envelope.event_id.encode("utf-8")).hexdigest()[:40]
     attempt_id = publication_id + "-attempt"
     status = "unknown"
@@ -296,10 +309,10 @@ class NativeHost:
         result = self.request("/v1/channels/qq/events", {"envelope": envelope, "context": {}})
         return PortResult(result["kind"], payload={key: value for key, value in result.items() if key != "kind"})
 
-    def register_routes(self, routes, names):
+    def register_routes(self, routes, names, *, refresh=False):
         return self.request("/routes", {"routes": [{"route_id": row.route_id, "message_type": row.message_type,
             "target_id": row.target_id, "name": names.get(row.route_id, row.target_id),
-            "members": sorted(row.allowed_sender_ids)} for row in routes]})
+            "members": sorted(row.allowed_sender_ids)} for row in routes], "refresh": refresh})
 
     def observe(self, envelope):
         return self.request("/observe", {"envelope": envelope})
@@ -421,6 +434,7 @@ def wait_transport(label, call, config, timeout_key="host_ready_timeout_seconds"
 async def serve(config):
     await asyncio.to_thread(other_gateway_idle, config)
     stop = asyncio.Event()
+    inbound_ready = asyncio.Event()
     # Inbound media is cached when the event arrives, independent of whether a
     # later turn, @ mention or action delegation ever asks to understand it.
     media_cache_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="soyo-media-cache")
@@ -439,15 +453,21 @@ async def serve(config):
     routes = await asyncio.to_thread(wait_transport, "NapCat", napcat.routes, config)
     await asyncio.to_thread(wait_transport, "DSH host",
                             lambda: host.request("/v1/channels/qq/status"), config)
-    await asyncio.to_thread(wait_transport, "DSH host",
-                            lambda: host.register_routes(routes, napcat.names), config)
-    log.info("DSH QQ admission: mention-only; committed-stages; authorized routes=%d", len(routes))
+    try:
+        await asyncio.wait_for(asyncio.to_thread(host.register_routes, routes, napcat.names), timeout=5)
+    except Exception as error:
+        # The host can keep its last registered routes; a slow receipt recovery
+        # must not prevent the single QQ writer from starting.
+        log.warning("DSH route registration deferred (%s); using host's existing routes", type(error).__name__)
+    social_groups = tuple(str(group_id) for group_id in config.get("qq_social_group_ids", ()))
+    log.info("DSH QQ admission: authorized routes=%d; social groups=%d", len(routes), len(social_groups))
     with SoyoQQChannel(config=ChannelConfig(
                            config["account_id"],
                            chunk_delay_seconds=config.get("chunk_delay_seconds", 0.6),
                            reply_part_chars=config.get("reply_part_chars", 1800),
                            max_reply_parts=config.get("max_reply_parts", 64),
-                           attachment_root=config.get("media_root", "")),
+                           attachment_root=config.get("media_root", ""),
+                           social_group_ids=social_groups),
                        routes=routes,
                        data_root=config["channel_root"]) as channel:
         # Preserve old unsent input as context only, never restart old reply obligations.
@@ -458,26 +478,24 @@ async def serve(config):
             channel.journal.finish_inbound(path, envelope, "restart_context_only")
 
         async def tick():
-            refresh = time.monotonic() + 300
             sync = 0
             while not stop.is_set():
                 try:
+                    inbound_ready.clear()
                     submit = functools.partial(channel.submit_pending_inbound, host,
                                                skip=is_fixed_sl_event,
                                                record_fn=lambda value: record(config, value))
                     await loop.run_in_executor(inbound_pool, submit)
-                    if time.monotonic() >= refresh:
-                        current_routes = await asyncio.to_thread(napcat.routes)
-                        channel.replace_routes(current_routes)
-                        await asyncio.to_thread(host.register_routes, current_routes, napcat.names)
-                        refresh = time.monotonic() + 300
                     if time.monotonic() >= sync:
-                        await asyncio.to_thread(host.request, "/sync")
+                        try:
+                            await asyncio.wait_for(asyncio.to_thread(host.request, "/sync", {"live": transport_connected}), timeout=5)
+                        except Exception as error:
+                            log.warning("DSH sync deferred (%s)", type(error).__name__)
                         sync = time.monotonic() + 10
                     health = channel.health_snapshot()
                     SoyoQQJournal.write_json(Path(config["status_file"]), {
                         "backend": "dsh", "state": "connected" if transport_connected else "connecting", "updated_at": time.time(),
-                        "mention_only": True, "final_only": False, "publication_mode": "committed-stages", "routes": len(channel.routes),
+                        "mention_only": not social_groups, "final_only": False, "publication_mode": "committed-stages", "routes": len(channel.routes),
                         "counters": {k: v for k, v in health.items() if k.startswith(("inbound_", "outbox_"))}})
                 except RuntimeError:
                     stop.set()
@@ -485,9 +503,24 @@ async def serve(config):
                 except Exception as error:
                     log.warning("DSH boundary not ready (%s); no unfenced retry", type(error).__name__)
                 try:
-                    await asyncio.wait_for(stop.wait(), 0.4)
+                    await asyncio.wait_for(inbound_ready.wait(), 0.4)
                 except TimeoutError:
                     pass
+
+        async def refresh_routes():
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), 300)
+                    return
+                except TimeoutError:
+                    pass
+                try:
+                    current_routes = await asyncio.to_thread(napcat.routes)
+                    channel.replace_routes(current_routes)
+                    await asyncio.wait_for(asyncio.to_thread(
+                        host.register_routes, current_routes, napcat.names, refresh=True), timeout=5)
+                except Exception as error:
+                    log.warning("DSH route refresh deferred (%s)", type(error).__name__)
 
         async def outbox_tick():
             # The outbox has its own writer-checked loop. Inbound spooling,
@@ -544,6 +577,7 @@ async def serve(config):
 
         ticker = asyncio.create_task(tick())
         outbox_ticker = asyncio.create_task(outbox_tick())
+        route_ticker = asyncio.create_task(refresh_routes())
         catchup_done = False
         try:
             while not stop.is_set():
@@ -588,6 +622,7 @@ async def serve(config):
                                 continue
                             decision = await asyncio.to_thread(channel.ingest_onebot_event, event)
                             if decision.accepted:
+                                inbound_ready.set()
                                 envelope = decision.envelope
                                 if envelope is not None:
                                     # Admission is already durable; all work
@@ -602,8 +637,10 @@ async def serve(config):
                         pass
         finally:
             stop.set()
+            route_ticker.cancel()
             await ticker
             await outbox_ticker
+            await asyncio.gather(route_ticker, return_exceptions=True)
             if event_tasks:
                 await asyncio.gather(*event_tasks, return_exceptions=True)
             media_cache_pool.shutdown(wait=False, cancel_futures=True)

@@ -26,6 +26,7 @@
   "onebot": {"enabled": false},
   "host_permission_mode": "workspace-write",
   "automation_jobs": [],
+  "native_options": {"qq_social_group_ids": [], "qq_social_call_names": []},
   "development": {"backend": "disabled"},
   "agent_line": {"routes": []}
 }

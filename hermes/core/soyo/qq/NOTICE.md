@@ -44,6 +44,11 @@ Modified further on 2026-10-11: bounded operator-only read projections for
 native data views and send-time-aware corpus identities preserving legacy
 rows. Data browsing cannot wake a model or mutate legacy memory stores.
 
+Modified on 2026-12-26 and 2026-12-27: added durable rolling-memory retry
+limits, source and recall rules, opt-in group participation, private message
+batching, scene-scoped sticker storage and receipt-based usage accounting.
+The single-writer and platform receipt requirements still apply.
+
 The reference snapshot is not a complete runnable upstream installation:
 faces resources, vendor dependencies and host runtime were not imported.
 Historical extraction ledgers are private maintenance records, not public

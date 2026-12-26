@@ -10,7 +10,11 @@ assert(process.argv[2], 'Pass an isolated native runtime, not a running deployme
 const modules = join(resolve(process.argv[2]), 'node_modules');
 const packages = new Set();
 for (const [directory, suffix] of [['.pnpm', 'node_modules/@earendil-works/pi-ai'], ['.portable', '']]) {
-  for (const entry of await readdir(join(modules, directory), { withFileTypes: true })) {
+  const entries = await readdir(join(modules, directory), { withFileTypes: true }).catch(error => {
+    if (error.code === 'ENOENT' && directory === '.portable') return [];
+    throw error;
+  });
+  for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     const candidate = join(modules, directory, entry.name, suffix);
     try {
@@ -18,7 +22,7 @@ for (const [directory, suffix] of [['.pnpm', 'node_modules/@earendil-works/pi-ai
       if (!info.isDirectory() || info.isSymbolicLink()) continue;
       const manifest = JSON.parse(await readFile(join(candidate, 'package.json'), 'utf8'));
       if (manifest.name !== '@earendil-works/pi-ai') continue;
-      assert.equal(manifest.version, '1.1.0');
+      assert.equal(manifest.version, '1.3.0');
       packages.add(await realpath(candidate));
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }

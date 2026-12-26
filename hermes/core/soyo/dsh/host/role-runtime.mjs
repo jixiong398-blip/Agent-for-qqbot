@@ -44,7 +44,7 @@ export const CHARACTER_TOOL_NAMES = new Set([
   'soyo_consult', 'soyo_development_decide', 'soyo_request_help', 'soyo_external_request', 'read_image',
   'soyo_attach_image', 'soyo_recent_images', 'soyo_draw_image', 'soyo_image_status',
   'soyo_image_collect', 'soyo_image_shelf',
-  'soyo_recall_images',
+  'soyo_recall_images', 'soyo_sticker',
 ]);
 export const dualMode = config => config.brain_mode === 'character-action';
 
@@ -108,6 +108,7 @@ function toolVisible(name, binding) {
   if (name === 'read_image') return !binding.cognition_only && hasCapability(binding, 'memory.recall');
   if (binding.internal && !binding.owner_continuation && !binding.task_continuation) return name === 'soyo_think' || name === 'soyo_memory' ||
     (binding.note_delivery && (name === 'pass_note' || name === 'leave_note'));
+  if (name === 'soyo_sticker') return binding.actor?.message_type === 'group' || ownerImageClass(binding.session_class);
   if (name === 'soyo_think' || name === 'soyo_memory' || name === 'soyo_qq_action' || name === 'soyo_qq_read') return true;
   if (READ_TOOLS.has(name)) return true;
   if (OWNER_ONLY_TOOLS.has(name)) return hasCapability(binding, 'qq.manage');
@@ -164,9 +165,10 @@ export class SoyoRoleRuntime {
   /** The API admission record persisted with a job before the model is woken. */
   admit(job, envelope = job.envelope) {
     const internal = Boolean(job.internal);
+    const groupSocial = envelope.message_type === 'group' && Boolean(job.group_wake);
     const ownerContinuation = internal && ['gpt-consultation', 'action-report'].includes(job.internal_source) &&
       /^[a-f0-9]{64}$/.test(job.origin_job_key ?? '') && ownerActorOf(this.config, envelope);
-    const sessionClass = privateOwnerOf(this.config, envelope) ? 'owner_private'
+    const sessionClass = groupSocial ? 'public' : privateOwnerOf(this.config, envelope) ? 'owner_private'
       : ownerGroupOf(this.config, envelope) ? 'owner_group' : 'public';
     const binding = {
       api: 'soyo-character-runtime-v1',
@@ -179,10 +181,11 @@ export class SoyoRoleRuntime {
       actor: { sender_id: String(envelope.sender_id), message_type: envelope.message_type },
       session_class: sessionClass,
       internal,
+      ...(groupSocial ? { group_social: true } : {}),
       owner_continuation: ownerContinuation,
       task_continuation: dualMode(this.config) && internal && job.internal_source === 'action-report' && /^[a-f0-9]{64}$/.test(job.origin_job_key ?? ''),
       note_delivery: internal && job.internal_source === 'scene-note',
-      capabilities: [...capabilities(this.config, envelope, internal, ownerContinuation)],
+      capabilities: groupSocial ? [] : [...capabilities(this.config, envelope, internal, ownerContinuation)],
     };
     job.binding = binding;
     job.capabilities = binding.capabilities;
@@ -215,14 +218,15 @@ export class SoyoRoleRuntime {
 
   exposed(agentOrId) {
     const state = this.current(agentOrId);
-    if (!state) return new Set();
+    if (!state || state.binding.group_social) return new Set();
     if (dualMode(this.config)) {
       if (state.lane === 'action') return this.executionTools(state.binding);
       const visible = new Set([...CHARACTER_TOOL_NAMES].filter(name => name === 'soyo_consult' ? state.capabilities.has('gpt.consult')
         : name === 'soyo_development_decide' ? state.capabilities.has('host.root') && state.capabilities.has('gpt.review')
           : name === 'soyo_request_help' ? state.binding.session_class === 'public' && !state.binding.internal && !state.binding.task_continuation
-          : name === 'soyo_external_request' ? state.binding.session_class === 'owner_private'
-           : IMAGE_RUNTIME_TOOLS.has(name) ? imageToolVisible(name, state.binding)
+           : name === 'soyo_external_request' ? state.binding.session_class === 'owner_private'
+           : name === 'soyo_sticker' ? toolVisible(name, state.binding)
+            : IMAGE_RUNTIME_TOOLS.has(name) ? imageToolVisible(name, state.binding)
           : true));
       // A public turn may still use its scene's bounded QQ/read tools, but a
       // request originating outside the owner lane must not jump straight into
@@ -236,6 +240,7 @@ export class SoyoRoleRuntime {
       ...(state.binding.note_delivery ? [state.binding.session_class === 'owner_private' ? 'pass_note' : 'leave_note'] : [])]);
     return new Set([
       'soyo_think', 'soyo_memory', 'soyo_qq_action', 'soyo_qq_read',
+      ...(toolVisible('soyo_sticker', state.binding) ? ['soyo_sticker'] : []),
       state.binding.session_class === 'owner_private' ? 'pass_note' : 'leave_note',
       ...READ_TOOLS,
       ...(state.capabilities.has('qq.manage') ? OWNER_ONLY_TOOLS : []),
@@ -256,7 +261,7 @@ export class SoyoRoleRuntime {
   /** Immutable tool duties are separate from the origin actor's permissions. */
   executionTools(binding) {
     if (binding.cognition_only) return new Set(['soyo_memory']);
-    const candidates = ['soyo_memory', 'soyo_qq_action', 'soyo_qq_read', 'soyo_live2d', 'soyo_peer_ask', 'soyo_review_candidate', 'soyo_review_status', 'pass_note', 'leave_note',
+    const candidates = ['soyo_memory', 'soyo_sticker', 'soyo_qq_action', 'soyo_qq_read', 'soyo_live2d', 'soyo_peer_ask', 'soyo_review_candidate', 'soyo_review_status', 'pass_note', 'leave_note',
       'soyo_draw_image', 'soyo_image_status', 'soyo_recall_images',
       ...READ_TOOLS, ...OWNER_ONLY_TOOLS, ...HOST_TOOL_NAMES,
       'schedule_create', 'schedule_list', 'schedule_update', 'schedule_delete'];
@@ -303,6 +308,11 @@ export class SoyoRoleRuntime {
     if (!state) throw Error('ROLE_INPUT_NOT_ADMITTED');
     if (state.binding.cognition_only && (exec.name !== 'soyo_memory' || !['cognition_read', 'cognition_status', 'cognition_apply'].includes(args.action)))
       throw Error('COGNITION_DUTY: automatic settlement has only its own batch read/apply tools');
+    if (exec.name === 'soyo_sticker' || (exec.name === 'soyo_memory' && args.action === 'sticker')) {
+      if (!toolVisible('soyo_sticker', state.binding) || state.binding.group_social ||
+          !['list', 'pool', 'keep', 'rename', 'drop', 'resolve'].includes(args.op))
+        throw Error('CAPABILITY_DENIED: sticker operation requires a scene grant; usage is recorded by platform receipts only');
+    }
     if (state.internal && !state.binding.owner_continuation && !state.binding.task_continuation && exec.name === 'soyo_memory' && !INTERNAL_READ_ACTIONS.has(args.action)) {
       throw Error('CAPABILITY_DENIED: GPT 回传整理回合只有受限记忆读取，不能写状态或发起新行动');
     }

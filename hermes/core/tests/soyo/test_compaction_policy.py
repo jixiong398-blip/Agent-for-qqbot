@@ -1,5 +1,5 @@
 import pytest
-from soyo.app.compaction import model_policy, configure_plugins
+from soyo.app.compaction import model_policy, configure_plugins, patch_tail_budget
 
 
 @pytest.mark.parametrize('window,output', [(400000,131072),(32768,4096),(8192,1024),(32768,25000)])
@@ -24,3 +24,15 @@ def test_existing_standard_group_and_qq_group_are_both_configured():
     policy = model_policy('fixture', {'name':'fixture','context_window':400000,'max_tokens':131072})
     configure_plugins([plugin],[policy])
     assert plugin['config'][0]['config']['modelPolicies'] == [policy]
+
+
+def test_tail_backport_changes_only_the_pinned_pressure_path():
+    pressure = "\tconst range = selectCompactableRange(agent.session, measurement, spec.retainTokens)\n"
+    overflow = "\tconst range = selectCompactableRange(agent.session, measurement, 0)\n"
+    patched = patch_tail_budget(pressure + overflow)
+    assert 'baseline.kind === "usage"' in patched
+    assert '(surfaceTokens - surfaceDeltaTokens) / baseline.tokens' in patched
+    assert patched.endswith(overflow)
+    assert patch_tail_budget(patched) == patched
+    with pytest.raises(ValueError, match="pressure compaction shape changed"):
+        patch_tail_budget(pressure * 2 + overflow)

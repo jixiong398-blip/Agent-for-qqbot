@@ -91,12 +91,6 @@ const STICKER_NAMES = Object.freeze({
   '无语': 'speechless',
   '拜托': 'clasp', '撒娇': 'clasp',
 });
-const STICKER_HINTS = [
-  ['excited', ['excite', 'happy', '开心', '兴奋', '激动', '耶', 'wink', '笑', '乐']],
-  ['sad', ['sad', 'cry', '难过', '伤心', '哭', '委屈', '泪']],
-  ['speechless', ['speechless', '无语', 'shy', '尴尬', '汗', '……', '害羞', '脸红']],
-  ['clasp', ['clasp', '拜托', '求', 'please', '撒娇', '嘛', '讨']],
-];
 
 export function resolveSticker(name, root) {
   const raw = String(name ?? '').trim();
@@ -104,9 +98,7 @@ export function resolveSticker(name, root) {
   const key = raw.toLowerCase();
   const canonical = STICKER_FILES[key] ? key : STICKER_NAMES[raw];
   if (canonical) return join(root, STICKER_FILES[canonical]);
-  for (const [emotion, words] of STICKER_HINTS)
-    if (words.some(word => key.includes(word))) return join(root, STICKER_FILES[emotion]);
-  return join(root, STICKER_FILES.tea);
+  return null;
 }
 
 /** Remove every sticker marker, including a truncated one at the end. */

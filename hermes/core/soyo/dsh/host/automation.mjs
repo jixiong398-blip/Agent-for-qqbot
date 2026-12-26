@@ -9,13 +9,15 @@ import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import z from '@deepseek-ai/schemastery';
 import { defineTool } from '@deepseek-ai/dsh-tools';
-import { notifyFeishu, reconcileQueuedRuns } from './automation-receipts.mjs';
+import { notifyFeishu, reconcileQueuedRuns, archiveOldRuns, archivedOccurrence } from './automation-receipts.mjs';
 import { ScheduledBrains } from './automation-brains.mjs';
 import { dualMode } from './role-runtime.mjs';
 import { openPrivate, syncDirectory, workerEnvironment, listenPrivate } from './platform.mjs';
+import { titledSessionSeed } from './session-seed.mjs';
+import { createSessionSchedule, scheduleSession } from './schedule-compat.mjs';
 
 export const name = 'soyo-automation';
-export const inject = ['agents', 'sessions', 'sessionPersistence', 'schedule', 'tools', 'workspaceRegistry', 'soyoBrains'];
+export const inject = ['agents', 'sessions', 'sessionPersistence', 'schedule', 'tools', 'systemPrompt', 'workspaceRegistry', 'soyoBrains'];
 export const Config = z.object({ configFile: z.string().required() });
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const probeJob = 'soyo-automation-runtime-probe';
@@ -103,10 +105,16 @@ export async function apply(ctx, settings) {
   };
   const saveRun = work => durable(join(runsRoot, work.id + '.json'), Object.fromEntries(Object.entries(work).filter(([key]) => !key.startsWith('_'))));
   let receiptTail = Promise.resolve();
+  let nextFullScan = 0;
   let receiptFlight = null, receiptObservation = { state: 'not_started', side_effects_replayed: false, model_woken: false };
   function reconcileReceipts() {
     if (receiptFlight) return receiptFlight; // Coalesce timer/catalog reads; never queue unbounded full scans.
-    const work = receiptTail.catch(() => {}).then(() => reconcileQueuedRuns(runsRoot, publicationRoot, saveRun));
+    const work = receiptTail.catch(() => {}).then(async () => {
+      const full = Date.now() >= nextFullScan;
+      const result = await reconcileQueuedRuns(runsRoot, publicationRoot, saveRun, full ? { since: 0 } : {});
+      if (full) nextFullScan = Date.now() + 6 * 3600_000;
+      return result;
+    });
     receiptTail = work; receiptFlight = work; receiptObservation = { state: 'running', side_effects_replayed: false, model_woken: false };
     work.then(value => { receiptObservation = { state: 'ready', ...value }; }, error => {
       receiptObservation = { state: 'deferred', error_type: error.name ?? 'Error', side_effects_replayed: false, model_woken: false };
@@ -241,6 +249,7 @@ export async function apply(ctx, settings) {
         const work = { id: digest([jobId, reminder.occurrence_at]), job_id: jobId, occurrence_at: reminder.occurrence_at, state: 'admitted', created_at: Date.now(),
           ...(jobId === probeJob ? { probe: true, marker: manifest[jobId].marker } : {}) };
         try { await privateJSON(join(runsRoot, work.id + '.json')); continue; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        if (await archivedOccurrence(join(root, 'runs-archive'), work.id)) continue;
         // DSH emits latest-missed reminders after restart. A prior occurrence
         // is kept as evidence but never becomes a new model/effect obligation.
         // Bound catch-up by the boot boundary alone: DSH delivers the newest
@@ -293,8 +302,7 @@ export async function apply(ctx, settings) {
   const stat = await ctx.sessionPersistence.stat(sessionId);
   if (!stat) {
     const cwd = join(config.workspace, 'automation'); await mkdir(cwd, { recursive: true, mode: 0o700 });
-    const session = ctx.sessions.prepare(sessionId, { meta: { cwd } });
-    session.append('session/title', { title: `${config.character_name || 'Bot'} · 自动化`, source: { kind: 'user' }, messageSeqs: [] });
+    const session = titledSessionSeed(ctx, sessionId, { cwd }, `${config.character_name || 'Bot'} · 自动化`);
     const handle = await ctx.sessionPersistence.create(session.header); try { await handle.append(session.snapshotEvents()); await handle.flush(); } finally { await handle.close(); }
   }
   const workspace = await ctx.workspaceRegistry.create(join(config.workspace, 'automation'), `${config.character_name || 'Bot'} · 自动化与心跳`); await workspace.setTitle(`${config.character_name || 'Bot'} · 自动化与心跳`); await workspace.attachSession(sessionId);
@@ -309,7 +317,7 @@ export async function apply(ctx, settings) {
       if (previous.config_digest !== signature) throw Error('Configured schedule changed; explicitly remove its old native Schedule before recreating it');
       continue;
     }
-    const record = await ctx.schedule.create(sessionId, request);
+    const record = await createSessionSchedule(ctx.schedule, sessionId, request);
     manifest[job.id] = { state: 'native', schedule_id: record.id, session_id: sessionId, config_digest: signature,
       title: record.title, catchup: false, created_at: new Date().toISOString() };
     await durable(manifestPath, manifest);
@@ -326,8 +334,8 @@ export async function apply(ctx, settings) {
       const existing = manifest[job.id];
       if (existing?.schedule_id && catalog.some(row => row.id === existing.schedule_id)) continue;
       const request = requestFor(job, config);
-      const orphan = catalog.find(row => row.sessionId === sessionId && row.title === request.title);
-      const record = orphan ?? await ctx.schedule.create(sessionId, request);
+      const orphan = catalog.find(row => scheduleSession(row) === sessionId && row.title === request.title);
+      const record = orphan ?? await createSessionSchedule(ctx.schedule, sessionId, request);
       manifest[job.id] = { state: 'migrated', schedule_id: record.id, session_id: sessionId, title: record.title, catchup: false, created_at: new Date().toISOString() };
       await durable(manifestPath, manifest); // persist EACH identity before the next creation
     }
@@ -349,7 +357,7 @@ export async function apply(ctx, settings) {
       const prior = manifest[probeJob];
       if (prior?.schedule_id && (await ctx.schedule.catalog()).some(row => row.id === prior.schedule_id && row.status === 'active'))
         return answer({ state: 'busy' }, 409);
-      const record = await ctx.schedule.create(sessionId, { title: `${config.character_name || 'Bot'} · native grant probe`, after_seconds: 15,
+      const record = await createSessionSchedule(ctx.schedule, sessionId, { title: `${config.character_name || 'Bot'} · native grant probe`, after_seconds: 15,
         prompt: `这是一次性、无平台副作用的原生 Schedule grant 验证。只调用一次 soyo_automation_probe_check，job_id=${probeJob}，读取返回的 marker 后最终只写 ${input.marker}。不能调用发布、web 或其他工具。` });
       manifest[probeJob] = { probe: true, marker: input.marker, schedule_id: record.id, session_id: sessionId, catchup: false };
       await durable(manifestPath, manifest);
@@ -370,9 +378,18 @@ export async function apply(ctx, settings) {
   // Historical receipt reconciliation is model/effect-free and may scan a large
   // ledger. Do not hold appReady (and the Web mux) until that scan finishes.
   reconcileReceipts().catch(() => console.error('Automation receipt reconciliation deferred; no effects replayed'));
-  const receiptTimer = setInterval(() => reconcileReceipts().catch(() => console.error('Automation receipt reconciliation deferred; no effects replayed')), 15000);
+  const reconcileMs = Math.max(30000, Number(config.automation_reconcile_interval_ms) || 300000);
+  const receiptTimer = setInterval(() => reconcileReceipts().catch(() => console.error('Automation receipt reconciliation deferred; no effects replayed')), reconcileMs);
   receiptTimer.unref();
-  ctx.effect(() => async () => { server.close(); clearInterval(receiptTimer); await receiptTail.catch(() => {});
+  // Settled run ledgers are audit data. Keep the hot directory bounded so the
+  // 15s reconciliation never re-reads months of history.
+  const archiveRuns = () => archiveOldRuns(runsRoot, join(root, 'runs-archive'), { limit: 500 })
+    .then(moved => { if (moved) console.info('[soyo-automation] archived %d settled run ledgers', moved); })
+    .catch(() => {});
+  const archiveKick = setTimeout(archiveRuns, 5000); archiveKick.unref?.();
+  const archiveTimer = setInterval(archiveRuns, 24 * 60 * 60 * 1000); archiveTimer.unref?.();
+  ctx.effect(() => async () => { server.close(); clearInterval(receiptTimer); clearTimeout(archiveKick);
+    clearInterval(archiveTimer); await receiptTail.catch(() => {});
     for (const works of active.values()) for (const work of works) clearTimeout(work._timer); });
   await listenPrivate(server, config, 'automation');
 }

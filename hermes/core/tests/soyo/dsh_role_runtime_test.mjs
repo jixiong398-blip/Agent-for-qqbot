@@ -33,6 +33,18 @@ test('group binding exposes read tools but no owner/action/GPT grant', () => {
   assert.match(runtime.guard({ agent, name: 'schedule_create' }), /CAPABILITY_DENIED|没有/);
 });
 
+test('ordinary private binding cannot access scene sticker tools', () => {
+  const runtime = new SoyoRoleRuntime({ account_id: '900001', admin_ids: ['100001'], memory_private_peers: ['100001'] });
+  const ordinary = { account_id: '900001', route_id: 'qq-private-100002', message_type: 'private',
+    target_id: '100002', sender_id: '100002', event_id: 'p2', occurred_at: 1, text: 'hi' };
+  const job = { key: 'b'.repeat(64), envelope: ordinary, internal: false };
+  const binding = runtime.admit(job, ordinary);
+  const agent = { id: 'sticker-private' };
+  runtime.begin(agent, job, ordinary);
+  assert.equal(runtime.exposed(agent).has('soyo_sticker'), false);
+  assert.equal(binding.session_class, 'public');
+});
+
 test('owner private binding exposes GPT, Schedule and action tools', () => {
   const runtime = new SoyoRoleRuntime(config);
   const job = { key: 'b'.repeat(64), envelope: owner };

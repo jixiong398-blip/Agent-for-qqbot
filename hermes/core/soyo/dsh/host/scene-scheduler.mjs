@@ -11,6 +11,25 @@ export function inputIntent(envelope) {
   return 'message';
 }
 
+export function isDrawingRevision(text) {
+  return /^(?:重新(?:画|弄|做|生成|编辑)|重画|重来|改图|修图|把.{1,40}(?:换|改)[成为]|(?:去掉|删掉)\S|(?:别|不要).{0,16}(?:加|画))/.test(text.trim());
+}
+
+export function takesImageLead(text) {
+  return /^(?:画(?:个|一[张幅]|成)|(?:照|按)(?:这张|这个|原图|参考图)|(?:把|帮我把)(?:这张|这个|原图).{0,20}(?:画|换成|改成|做成))/.test(text.trim());
+}
+
+export function isStandaloneImage(envelope) {
+  const media = envelope.media;
+  if (!Array.isArray(media) || !media.length || envelope.reply_to || envelope.forward_refs?.length) return false;
+  let text = envelope.text;
+  for (const item of media) {
+    if (item?.kind !== 'image' || !item.placeholder || !item.ref || item.metadata?.sticker) return false;
+    text = text.replace(item.placeholder, '');
+  }
+  return !text.trim();
+}
+
 export class SceneScheduler {
   constructor({ run, save, owner = () => false, quietMs = 250, maxWaitMs = 900, limit = 2, onError = () => {} }) {
     Object.assign(this, { run, save, owner, quietMs, maxWaitMs, limit, onError });

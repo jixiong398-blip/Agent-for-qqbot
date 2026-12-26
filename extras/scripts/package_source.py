@@ -15,25 +15,33 @@ ROOT_FILES = {'README.md', 'USER_AGENTS.md', 'UPGRADE.md', 'MIGRATION.md', 'VALI
     'LICENSE', 'VERSION', 'CHANGELOG.md', 'application.toml', 'install.bat', 'start.bat', 'Stop-All.bat',
     '配置API.bat', 'update.bat', 'install.sh', 'start.sh', 'configure.sh', 'stop.sh', 'update.sh', '.gitignore', '.gitattributes'}
 COMPAT_DOCS = {'hermes/' + name for name in ROOT_FILES if name.endswith('.md')}
-SCRIPT_FILES = {'bootstrap.py', 'bootstrap.ps1', 'portable_launcher.py', 'build_portable.py', 'install.py', 'setup_config.py', 'upgrade.py', 'decrypt_cvpkg.py', 'package_source.py'}
+PUBLIC_OPERATORS = {'hermes/core/scripts/' + name for name in (
+    'bangear_sync.py', 'sync_bandori.py', 'retry_cognition_batch.py')}
+SCRIPT_FILES = {'bootstrap.py', 'bootstrap.ps1', 'portable_launcher.py', 'build_portable.py', 'install.py', 'setup_config.py', 'upgrade.py', 'package_source.py'}
 
 
 def allowed(name):
     p = Path(name)
+    if name in PUBLIC_OPERATORS or name in {'hermes/LICENSE', 'hermes/package.json', 'hermes/.gitignore'}: return True
     if name in ROOT_FILES or name in COMPAT_DOCS or name in {'hermes/.gitattributes', 'hermes/core/LICENSE', 'hermes/core/README.md', 'hermes/core/pyproject.toml', 'third_party/README.md', 'third_party/napcat-source.json', 'third_party/NAPCAT-LICENSE.txt'}: return True
     if name.startswith('templates/'): return p.name in {'deployment.example.json', 'deployment.local.example.json', 'SOUL-template.md', 'README.md', 'BEHAVIOR-template.md', '.env.template', 'config-template.yaml'}
     if name.startswith('hermes/templates/'): return p.name in {'SOUL-template.md', 'CORTEX.md', 'CEREBELLUM.md', '.env.template', 'config-template.yaml'}
-    if name.startswith('extras/scripts/'): return p.name in SCRIPT_FILES
+    if name.startswith('extras/scripts/'): return p.parent.as_posix() == 'extras/scripts' and p.name in SCRIPT_FILES
     if name in {'extras/build-release.ps1', 'extras/build-installer.iss', 'extras/build-installer.nsi'}: return True
     if name.startswith('hermes/core/soyo/'):
         return '__pycache__' not in p.parts and p.suffix in {'.py', '.mjs', '.js', '.json', '.md'} or name.startswith('hermes/core/soyo/') and p.name == 'LICENSE'
     if name.startswith('hermes/core/tests/soyo/'):
-        return '__pycache__' not in p.parts and (p.name in {'conftest.py', 'response-observer.mjs', 'qq_final_only_native_probe.mjs', 'drawing_tools_native_probe.mjs', 'pi_ai_native_probe.mjs'} or p.name.startswith('test_') and p.suffix == '.py'
+        return '__pycache__' not in p.parts and (p.name in {'conftest.py', 'response-observer.mjs', 'bandori_incremental_probe.py', 'qq_final_only_native_probe.mjs', 'drawing_tools_native_probe.mjs', 'pi_ai_native_probe.mjs'} or p.name.startswith('test_') and p.suffix == '.py'
             or p.name.endswith('.test.mjs') or p.name.startswith('dsh_') and p.name.endswith('_test.mjs'))
     if name.startswith('modules/dashboard/'):
         return name in {'modules/dashboard/server.py', 'modules/dashboard/static/index.html', 'modules/dashboard/static/app.css', 'modules/dashboard/static/app.js'}
     if name.startswith('modules/live2d/'):
-        return not any(part in {'node_modules', 'models', 'figure', 'downloads'} for part in p.parts) and p.name not in {'conf.json', 'window_state.json', 'live2d_pref.json', 'package-lock.json'} and p.suffix in {'.js', '.css', '.html', '.json', '.png', '.ico', '.md'}
+        return p.relative_to('modules/live2d').as_posix() in {
+            'main.js', 'package.json', 'preload.js', 'control-auth.js', 'hermes-ws.js', 'settings.html',
+            'renderer/app.js', 'renderer/index.html', 'renderer/style.css',
+            'assets/lib/live2dcubismcore.min.js', 'assets/lib/pixi.min.js',
+            'assets/lib/pixi-live2d-display-cubism4.min.js',
+        }
     return False  # NapCat login/runtime, knowledge vaults, internal docs and all homes are excluded.
 
 
@@ -60,7 +68,7 @@ def main():
         if file.suffix == '.sh': data=data.replace(b'\r\n', b'\n')
         if re.search(rb'\bsk-[A-Za-z0-9_-]{20,}', data): raise SystemExit('Credential-shaped source content requires review: '+name)
         payloads[name]=data
-    required = {'application.toml','hermes/core/soyo/app/__main__.py','hermes/core/soyo/dsh/host/package.json','hermes/core/soyo/dsh/asuna-ui/vendor/source.json'}
+    required = PUBLIC_OPERATORS | {'application.toml','hermes/core/soyo/app/__main__.py','hermes/core/soyo/dsh/host/package.json','hermes/core/soyo/dsh/asuna-ui/vendor/source.json'}
     if required-set(payloads): raise SystemExit('Required source inputs ignored or missing: '+','.join(sorted(required-set(payloads))))
     destination.mkdir(parents=True, exist_ok=False)
     manifest=[]

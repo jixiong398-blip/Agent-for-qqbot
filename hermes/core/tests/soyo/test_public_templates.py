@@ -55,6 +55,12 @@ def test_every_public_template_and_legacy_pointer_is_in_source_staging_allowlist
             text = path.read_text(encoding='utf-8')
             assert not re.search(r'(?i)\bsoyo\b|长崎素世|BanG\s*Dream', text), name
     assert not module.allowed('modules/live2d/conf.json')
+    assert not module.allowed('modules/live2d/test_screenshot2.png')
+    assert not module.allowed('modules/live2d/download.html')
+    assert not module.allowed('modules/live2d/download-backend.js')
+    assert not module.allowed('modules/live2d/assets/private.model3.json')
+    assert module.allowed('modules/live2d/renderer/app.js')
+    assert not module.allowed('extras/scripts/decrypt_cvpkg.py')
     assert not module.allowed('private/deployment.json')
 
 

@@ -16,6 +16,21 @@ from .config import atomic_json, metadata, project_root, read_json, validate
 from .compaction import SUMMARY_CEILING, configure_plugins, model_policy
 
 
+def _host_boundary(home, config, modules):
+    row = {"id": "soyo-host-boundary", "name": "@soyo/dsh-host-boundary", "config": {
+        "host": config["native_host"], "port": config["native_port"],
+        "accessKeyFile": str(home / "private/web-access-key"), "requireAccessKey": config.get("native_require_key", False),
+        "setupApiURL": f'http://127.0.0.1:{config["management_port"]}/', "setupKeyFile": str(home / "private/control-key")}}
+    # pnpm deploy keeps the token provider beside the Web bundle, not
+    # necessarily in the profile's top-level node_modules.
+    provider = '@deepseek-ai/dsh-host-authentication-token'
+    web = modules / '@deepseek-ai/dsh-web-app/package.json'
+    if ((modules / provider / 'package.json').is_file() or
+            web.is_file() and provider in json.loads(web.read_bytes()).get('dependencies', {})):
+        row["inject"] = ["connection.authentication"]
+    return row
+
+
 def render(home, config, runtime):
     import yaml
     home, runtime = Path(home), Path(runtime)
@@ -205,9 +220,7 @@ def render(home, config, runtime):
              {"id": "preset-soyo-qq-compaction", "name": "@deepseek-ai/dsh-agent-preset", "config": qq_preset},
              {"id": "preset-soyo-action-full", "name": "@deepseek-ai/dsh-agent-preset", "config": action_preset},
               {"id": "llm-retry", "name": "@deepseek-ai/dsh-llm-retry", "config": {}},
-             {"id": "soyo-host-boundary", "name": "@soyo/dsh-host-boundary", "config": {"host": config["native_host"],
-                "port": config["native_port"], "accessKeyFile": str(home / "private/web-access-key"), "requireAccessKey": config["native_require_key"],
-                "setupApiURL": f'http://127.0.0.1:{config["management_port"]}/', "setupKeyFile": str(home / 'private/control-key')}},
+             _host_boundary(home, config, modules),
             *[{"id": name, "name": "@soyo/dsh-host-boundary/" + module, "config": {"configFile": str(config_file)}}
                 for name, module in (("soyo-qq-native", "qq-native"), ("soyo-automation", "automation"), ("soyo-agent-line", "agent-line"), ("soyo-peer", "peer"))
                 if module not in {"automation", "agent-line"} or qq.get("enabled", False)],
@@ -252,10 +265,7 @@ def render_setup(home, config, runtime):
         {"id": "connection", "config": {"trustedHosts": [f'{config["native_host"]}:{config["native_port"]}']}},
         {"id": "llm-pi-ai", "config": {"providers": {}}},
         {"insert": [
-            {"id": "soyo-host-boundary", "name": "@soyo/dsh-host-boundary", "config": {
-                "host": config['native_host'], "port": config['native_port'], "accessKeyFile": str(home / 'private/web-access-key'),
-                "requireAccessKey": config.get('native_require_key', False),
-                "setupApiURL": f'http://127.0.0.1:{config["management_port"]}/', "setupKeyFile": str(home / 'private/control-key')}},
+            _host_boundary(home, config, modules),
             {"id": "soyo-dashboard", "name": "@soyo/dsh-dashboard", "config": {
                 "apiURL": f'http://127.0.0.1:{config["management_port"]}', "publicURL": '',
                 "readSessionIds": [], "controlSessionIds": [], "accessKeyFile": str(home / 'private/control-key')}}

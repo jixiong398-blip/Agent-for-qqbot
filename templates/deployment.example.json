@@ -16,6 +16,6 @@
   "host_permission_mode": "workspace-write",
   "automation_jobs": [],
   "development": {"backend": "disabled"},
-  "native_options": {},
+  "native_options": {"qq_social_group_ids": [], "qq_social_call_names": []},
   "agent_line": {"routes": []}
 }

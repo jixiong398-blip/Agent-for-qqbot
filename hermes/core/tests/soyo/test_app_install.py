@@ -59,6 +59,37 @@ def test_linked_instance_home_is_rejected_before_resolving_it(tmp_path):
     finally: remove_directory_link(link)
 
 
+def test_optional_viewer_install_keeps_models_and_old_downloads_outside_runtime(tmp_path, monkeypatch):
+    import sys
+
+    home = tmp_path / 'instance'
+    value = config.initialize(home)
+    source = tmp_path / 'viewer'
+    source.mkdir()
+    value['live2d']['directory'] = str(source)
+    config.atomic_json(home / 'deployment.json', value)
+    for name in ('main.js', 'package.json', 'models/local.model3.json', 'downloads/old',
+                 'download-backend.js', 'download.html', 'conf.json', 'test_render.png'):
+        path = source / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'fixture')
+
+    def fake_install(argv, *, cwd):
+        assert argv[:2] == ['fixture-npm', 'install']
+        assert sorted(p.name for p in cwd.iterdir()) == ['main.js', 'package.json']
+        executable = {'win32': 'electron.exe', 'darwin': 'Electron.app/Contents/MacOS/Electron'}.get(sys.platform, 'electron')
+        electron = cwd / 'node_modules/electron/dist' / executable
+        electron.parent.mkdir(parents=True)
+        electron.touch()
+
+    monkeypatch.setattr(install, 'node_and_npm', lambda _: ('fixture-node', ['fixture-npm']))
+    monkeypatch.setattr(install, 'run', fake_install)
+    install.install_live2d(home)
+    receipt = config.read_json(home / 'private/live2d-runtime.json')
+    assert set(receipt) == {'directory', 'electron'} and Path(receipt['electron']).is_file()
+    assert (source / 'models/local.model3.json').read_bytes() == b'fixture'
+
+
 def test_deployment_overlay_changes_only_workspace_roots_not_registry_resolution(tmp_path):
     source = tmp_path / 'source'
     for name, path in [('fixture-native', 'apps/cli'), ('@deepseek-ai/schemastery', 'vendor/schemastery')]:
@@ -94,6 +125,8 @@ def test_render_pins_browser_authority_to_connection_not_advertised_url(tmp_path
     selected = runtime(home, 'fixture')
     preset = Path(selected['modules']) / '@deepseek-ai/dsh-web-app/presets/standard.patch.yml'
     preset.parent.mkdir(parents=True)
+    (preset.parent.parent / 'package.json').write_text(json.dumps({
+        'dependencies': {'@deepseek-ai/dsh-host-authentication-token': 'workspace:*'}}))
     # render() rewrites the standard preset's first plugin (persona) and then
     # composes the action preset from named services, so the fixture must carry
     # both the placeholder slot and the ids a real install exposes.
@@ -109,6 +142,7 @@ def test_render_pins_browser_authority_to_connection_not_advertised_url(tmp_path
     assert entries['web-runtime']['config']['publicUrl'] == f'http://{host}:{value["native_port"]}/'
     inserted = {row['id']: row for group in rows for row in group.get('insert', [])}
     ingress = inserted['soyo-host-boundary']['config']
+    assert inserted['soyo-host-boundary']['inject'] == ['connection.authentication']
     assert ingress['host'] == host and ingress['requireAccessKey'] is False
     assert inserted['soyo-dashboard']['config']['apiURL'] == f'http://{host}:{value["management_port"]}'
     assert entries['webserver']['config']['host'] == '127.0.0.1'

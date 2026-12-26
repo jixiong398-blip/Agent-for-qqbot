@@ -108,7 +108,7 @@ try {
   assert.match(html, /管理 Web/);
   assert.match(html, /noopener noreferrer/);
   assert(!html.includes('iframe'));
-  console.log(JSON.stringify({ passed: true, dshVersion: '0.2.0-rc.2', native_tool_runtime_http_verified: true,
+  console.log(JSON.stringify({ passed: true, dshVersion: require('@deepseek-ai/dsh-tools/package.json').version, native_tool_runtime_http_verified: true,
     http_key_auth_verified: true, csrf_scheduled_only: true, wrong_backend_mutations: 0, denied_call_http_requests: 0,
     lost_receipt_unknown_no_retry: true, unauthorized_mutations: 0, napcat_commands: 0,
     client_slot_core_render_verified: true, manifest_export_verified: true,

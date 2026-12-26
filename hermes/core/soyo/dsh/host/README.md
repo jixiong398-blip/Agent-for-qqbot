@@ -3,7 +3,7 @@
 通过项目根目录的统一安装器装配，见 [主说明](../../../../README.md) 与
 [迁移状态](../../../../MIGRATION.md)。版本与发布状态以仓库根文档为准；实际验证范围见 [验证边界](../../../../VALIDATION.md)。
 
-- 固定整套 Asuna DSH fork `0.2.1-rc.2` / `5713aab7963851d1a87482058c33c4af0e1c2ff8`，不只替换 UI 包。
+- 整套 Asuna DSH fork 固定为 `0.2.3-alpha.3` / `66866084ca25d67f76571c01122fe993b05dc4c2`。Host、Web Chat、Renderer 和 Compaction Basic 同源构建；旧版 peer 范围仅供接口兼容。
 - `index.mjs` 是独立本机回环入口，保留 DSH Host/Origin/cookie/API/mux admission。
   默认本机直接进入，无额外 Key 页面；远程维护软件不属于用户产品。
   检查实际 TCP peer，不相信转发头；原生签名 cookie、Host/Origin 和 WebSocket admission 仍保留。

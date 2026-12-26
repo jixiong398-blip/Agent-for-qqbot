@@ -15,11 +15,13 @@ import uuid
 
 from soyo.platform import (bootstrap_directory, directory_link, file_lock, is_link,
                            protect, remove_directory_link, worker_environment)
+from .compaction import TAIL_BUDGET_PATCH_ID, patch_tail_budget
 from .config import atomic_json, executable, initialize, metadata, project_root, read_json, venv_python
 
 PLUGINS = {"@soyo/dsh-host-boundary": "host", "@soyo/dsh-asuna-ui": "asuna-ui", "@soyo/dsh-dashboard": "dashboard"}
 PI_AI_PACKAGE = "@earendil-works/pi-ai"
-PI_AI_VERSION = "1.1.0"
+PI_AI_VERSION = "1.3.0"
+PI_AI_VERSIONS = {"1.1.0", PI_AI_VERSION}
 PI_AI_PATCH_ID = "responses-compat-v2"
 
 # The pinned pi-ai release already stops parsing partial tool JSON on every
@@ -111,7 +113,7 @@ def _prepare_pi_ai_package_patch(package):
     """Validate and prepare every file before mutating this package."""
     package = Path(package).resolve(strict=True)
     manifest = json.loads((package / "package.json").read_text(encoding="utf-8"))
-    if manifest.get("name") != PI_AI_PACKAGE or manifest.get("version") != PI_AI_VERSION:
+    if manifest.get("name") != PI_AI_PACKAGE or manifest.get("version") not in PI_AI_VERSIONS:
         raise ValueError("Unsupported pi-ai package for the reviewed Responses compatibility patch")
     stream_target = package / "dist/api/openai-responses-shared.js"
     stream_source = stream_target.read_text(encoding="utf-8")
@@ -206,7 +208,7 @@ def _materialize_link_path(root, path):
 
 
 def patch_pi_ai_runtime(modules, *, isolate=False):
-    """Apply the reviewed patch to exactly pi-ai 1.1.0 in a native closure.
+    """Apply the reviewed patch to the pinned pi-ai package in a native closure.
 
     Reused runtimes link packages back to an older immutable build. In that
     case materialize only pi-ai into the new runtime before patching, so a
@@ -235,7 +237,7 @@ def patch_pi_ai_tree(root):
             continue
         if manifest.get("name") != PI_AI_PACKAGE:
             continue
-        if manifest.get("version") != PI_AI_VERSION:
+        if manifest.get("version") not in PI_AI_VERSIONS:
             raise ValueError("Unsupported pi-ai package for the reviewed Responses compatibility patch")
         resolved = package.resolve(strict=True)
         if resolved in seen:
@@ -247,20 +249,29 @@ def patch_pi_ai_tree(root):
     # Preflight every copy first; an unsupported second artifact must not leave
     # the exported bundle with only the first artifact patched.
     prepared = [_prepare_pi_ai_package_patch(package) for package in sorted(packages)]
+    versions = {version for version, _files in prepared}
+    if len(versions) != 1:
+        raise ValueError("An exported native runtime must use one pi-ai version")
     patches = [_apply_pi_ai_package_patch(version, files) for version, files in prepared]
-    return {"package": PI_AI_PACKAGE, "version": PI_AI_VERSION,
+    return {"package": PI_AI_PACKAGE, "version": versions.pop(),
             "copies": len(patches), "changed": sum(item["changed"] for item in patches)}
+
+
+def check_node_version(version):
+    if not isinstance(version, str) or not re.fullmatch(r'v?\d+\.\d+\.\d+', version):
+        raise ValueError('Invalid Node.js version')
+    major, minor, patch = map(int, version.removeprefix('v').split('.'))
+    spec = metadata()["runtime"]
+    minimum = spec.get('node_26_minimum', spec['node_minimum']) if major == 26 else spec['node_minimum']
+    if (major, minor, patch) < tuple(map(int, minimum.split("."))) or major in spec.get("node_excluded_majors", []):
+        raise ValueError("Node.js does not meet the supported versions in application.toml")
 
 
 def node_and_npm(config):
     node, npm = executable("node", config), executable("npm", config)
     if not node or not npm:
         raise ValueError("Install Node.js/npm at the application.toml minimum or configure explicit executables")
-    version = subprocess.check_output([node, "--version"], text=True, timeout=15).strip().removeprefix("v")
-    major, minor, patch = tuple(map(int, version.split(".")[:3]))
-    spec = metadata()["runtime"]
-    if (major, minor, patch) < tuple(map(int, spec["node_minimum"].split("."))) or major in spec.get("node_excluded_majors", []):
-        raise ValueError("Node.js does not meet the supported versions in application.toml")
+    check_node_version(subprocess.check_output([node, "--version"], text=True, timeout=15).strip())
     candidates = [Path(npm).parent / "node_modules/npm/bin/npm-cli.js",
                   Path(npm).resolve().parent.parent / "lib/node_modules/npm/bin/npm-cli.js"]
     for script in candidates:
@@ -271,8 +282,8 @@ def node_and_npm(config):
     raise ValueError("npm-cli.js missing; configure a complete Node.js installation")
 
 
-def source_fingerprint():
-    root = project_root()
+def source_fingerprint(root=None):
+    root = project_root() if root is None else Path(root)
     files = [root / "application.toml", root / "hermes/core/pyproject.toml"]
     files += sorted(p for p in (root / "hermes/core/soyo").rglob("*") if p.is_file()
                     and "__pycache__" not in p.parts and p.suffix != ".pyc")
@@ -290,6 +301,8 @@ def native_build_key(node, config):
              'native_compat_patch': PI_AI_PATCH_ID,
              'plugins': {name: json.loads((project_root() / 'hermes/core/soyo/dsh' / directory / 'package.json').read_text(encoding='utf-8'))
                          for name, directory in PLUGINS.items()}}
+    if spec['dsh_version'] == '0.2.1-rc.2':
+        value['compaction_tail_patch'] = TAIL_BUDGET_PATCH_ID
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -312,6 +325,8 @@ def _verify_cached_native_compat(previous, home):
     if receipt.get('native_compat_patch_id') != PI_AI_PATCH_ID:
         raise ValueError('Cached native compatibility patch differs; rebuild the pinned runtime')
     version, files = _prepare_pi_ai_package_patch(locate_pi_ai_package(modules))
+    if version != metadata()['runtime']['pi_ai_version']:
+        raise ValueError('Cached native compatibility patch SDK version mismatch')
     if any(source != patched for _target, source, patched in files):
         raise ValueError('Cached native compatibility patch is incomplete; prior runtime retained')
     return {'package': PI_AI_PACKAGE, 'version': version, 'changed': False,
@@ -350,7 +365,10 @@ def reuse_native(destination, previous, node, home):
     manifest = json.loads((modules / spec['dsh_package'] / 'package.json').read_text(encoding='utf-8'))
     entry = modules / spec['dsh_package'] / manifest['bin']['dsh']
     if not entry.is_file(): raise ValueError('Cached native CLI is missing')
-    return {key: previous[key] for key in ('package_manager', 'upstream_commit', 'upstream_lock_sha256', 'deployment_roots', 'deployment_lock_sha256')} | {
+    reused = ('package_manager', 'upstream_commit', 'upstream_lock_sha256', 'deployment_roots', 'deployment_lock_sha256')
+    if spec['dsh_version'] == '0.2.1-rc.2':
+        reused += ('compaction_tail_patch',)
+    return {key: previous[key] for key in reused} | {
         'node': node, 'modules': str(modules), 'cli': str(entry), 'native_reused_from': previous['directory'],
         'native_compat_patch_id': PI_AI_PATCH_ID, 'native_compat_patches': [compat_patch]}
 
@@ -436,14 +454,23 @@ def _build_native(destination, config, node, npm):
     run([git, "-C", source, "remote", "add", "origin", spec["inline_repository"]], env=env)
     run([git, "-C", source, "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60",
          "fetch", "--depth=1", "origin", spec["inline_commit"]], env=env)
-    run([git, "-C", source, "checkout", "--detach", spec["inline_commit"]], env=env)
+    run([git, "-C", source, "-c", "core.autocrlf=false", "checkout", "--detach", spec["inline_commit"]], env=env)
     actual = subprocess.check_output([git, "-C", source, "rev-parse", "HEAD"], text=True, env=env).strip()
     if actual != spec["inline_commit"]:
         raise ValueError("Native fork commit mismatch")
     package = json.loads((source / "package.json").read_text(encoding="utf-8"))
     if package.get("version") != spec["dsh_version"]:
         raise ValueError("Native fork version differs from application.toml")
+    original_lock = hashlib.sha256((source / 'pnpm-lock.yaml').read_bytes()).hexdigest()
+    if original_lock != spec['upstream_lock_sha256']:
+        raise ValueError('Native dependency lock differs from application.toml')
+    if spec["dsh_version"] == "0.2.1-rc.2":
+        compaction_source = source / "packages/compaction/compaction-basic/src/index.ts"
+        compaction_source.write_text(patch_tail_budget(compaction_source.read_text(encoding="utf-8")),
+                                     encoding="utf-8", newline="\n")
     manager = package.get("packageManager", "")
+    if manager != spec['package_manager']:
+        raise ValueError('Native package manager differs from application.toml')
     if not re.fullmatch(r"pnpm@[0-9]+\.[0-9]+\.[0-9]+(?:\+[a-zA-Z0-9.]+)?", manager):
         raise ValueError("Native fork must declare an exact pnpm version")
     # Install the pinned package-manager CLI once. Do not execute .cmd launchers
@@ -465,9 +492,10 @@ def _build_native(destination, config, node, npm):
     if spec["dsh_package"] not in closure.get("dependencies", {}):
         raise ValueError("Pinned upstream runtime closure has no native CLI")
     # Make the plugin imports and Web client roster direct roots of the deployed
-    # closure. This is a manifest-only overlay; all implementation is the pinned
-    # fork. Keep both original and overlaid lock hashes in the receipt.
-    original_lock = hashlib.sha256((source / "pnpm-lock.yaml").read_bytes()).hexdigest()
+    # closure. This step only changes the manifest and lock. Keep both original
+    # and overlaid lock hashes in the receipt.
+    if hashlib.sha256((source / 'pnpm-lock.yaml').read_bytes()).hexdigest() != original_lock:
+        raise ValueError('Frozen native lock changed during build')
     roots = {spec["dsh_package"], "@deepseek-ai/dsh-web-app", "@deepseek-ai/dsh-web-frontend", *spec["inline_packages"]}
     for directory in PLUGINS.values():
         data = json.loads((project_root() / "hermes/core/soyo/dsh" / directory / "package.json").read_text(encoding="utf-8"))
@@ -491,9 +519,11 @@ def _build_native(destination, config, node, npm):
         shutil.copytree(project_root() / "hermes/core/soyo/dsh" / directory, target,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     compat_patch = patch_pi_ai_runtime(modules)
-    for name in [spec["dsh_package"], "@deepseek-ai/dsh-web-app", *spec["inline_packages"]]:
+    if compat_patch['version'] != spec['pi_ai_version']:
+        raise ValueError('Native SDK differs from application.toml')
+    for name in [spec["dsh_package"], "@deepseek-ai/dsh-web-app", "@deepseek-ai/dsh-web-frontend", *spec["inline_packages"]]:
         data = json.loads((modules / name / "package.json").read_text(encoding="utf-8"))
-        if data.get("version") != spec["dsh_version"]:
+        if data.get('name') != name or data.get("version") != spec["dsh_version"]:
             raise ValueError("Native runtime contains a mismatched fork package")
     cli_manifest = json.loads((modules / spec["dsh_package"] / "package.json").read_text(encoding="utf-8"))
     entry = cli_manifest["bin"]["dsh"]
@@ -503,7 +533,8 @@ def _build_native(destination, config, node, npm):
     return {"node": node, "cli": str(cli), "modules": str(modules), "package_manager": manager,
             "upstream_commit": actual, "upstream_lock_sha256": original_lock, "deployment_roots": sorted(roots),
             "deployment_lock_sha256": hashlib.sha256((source / "pnpm-lock.yaml").read_bytes()).hexdigest(),
-            "native_compat_patch_id": PI_AI_PATCH_ID, "native_compat_patches": [compat_patch]}
+            "native_compat_patch_id": PI_AI_PATCH_ID, "native_compat_patches": [compat_patch],
+            **({"compaction_tail_patch": TAIL_BUDGET_PATCH_ID} if spec["dsh_version"] == "0.2.1-rc.2" else {})}
 
 
 def select_runtime(home, receipt):
@@ -669,18 +700,12 @@ def install_live2d(home):
         _node, npm = node_and_npm(config)
         destination = home / 'runtimes' / ('live2d-' + uuid.uuid4().hex)
         source = Path(config['live2d']['directory'])
-        shutil.copytree(source, destination, ignore=shutil.ignore_patterns('node_modules', 'models', 'figure', 'conf.json', 'window_state.json', 'live2d_pref.json'))
+        shutil.copytree(source, destination, ignore=shutil.ignore_patterns('node_modules', 'models', 'figure', 'downloads',
+            'download.html', 'download-backend.js', 'test*.png', 'conf.json', 'window_state.json', 'live2d_pref.json'))
         protect(destination, directory=True)
-        (destination / 'tools').mkdir(exist_ok=True)
-        shutil.copy2(project_root() / 'extras/scripts/decrypt_cvpkg.py', destination / 'tools/decrypt_cvpkg.py')
-        venv = destination / 'venv'
-        run([sys.executable, '-m', 'venv', str(venv)])
-        live_python = venv / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
-        run([str(live_python), '-m', 'pip', 'install', '--index-url', config['registries']['pypi'],
-             '--disable-pip-version-check', '-e', str(project_root() / 'hermes/core') + '[live2d]'])
         run([*npm, 'install', '--registry', config['registries']['npm'], '--no-audit', '--no-fund'], cwd=destination)
         if os.name == 'nt': electron = destination / 'node_modules/electron/dist/electron.exe'
         elif sys.platform == 'darwin': electron = destination / 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron'
         else: electron = destination / 'node_modules/electron/dist/electron'
         if not electron.is_file(): raise ValueError('Optional Electron distribution is missing')
-        atomic_json(home / 'private/live2d-runtime.json', {'directory': str(destination), 'electron': str(electron), 'python': str(live_python)})
+        atomic_json(home / 'private/live2d-runtime.json', {'directory': str(destination), 'electron': str(electron)})

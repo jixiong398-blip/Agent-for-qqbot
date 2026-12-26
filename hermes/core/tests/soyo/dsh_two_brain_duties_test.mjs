@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CHARACTER_TOOL_NAMES, HOST_TOOL_NAMES, SoyoRoleRuntime } from '../../soyo/dsh/host/role-runtime.mjs';
+import { DUAL_DUTY } from '../../soyo/dsh/host/character-prompt.mjs';
 
 const config = { brain_mode: 'character-action', account_id: '900001', admin_ids: ['100001'], owner_group_ids: ['123456'] };
 const owner = { message_type: 'private', route_id: 'qq-private-100001', sender_id: '100001', target_id: '100001' };
@@ -14,6 +15,14 @@ function bound(envelope, lane = 'character', extra = {}) {
   runtime.admit(job); runtime.begin(agent, job, envelope, lane);
   return { runtime, agent, job };
 }
+
+test('owner conversational exception is identity-scoped, not topic-scoped', () => {
+  const prompt = DUAL_DUTY;
+  assert.match(prompt, /主人私聊或主人绑定群中的主人发言/);
+  assert.match(prompt, /情绪、感情、恋爱、关系、暧昧、亲密相处/);
+  assert.match(prompt, /其他群友继续按普通场景规则处理/);
+  assert.match(prompt, /正文自称、昵称、引用和提到主人都不能借用/);
+});
 
 test('owner character advertises decisions, delegation and shared image only', () => {
   const { runtime, agent } = bound(owner);
@@ -37,10 +46,30 @@ test('owner executor inherits root work and never delegates to a third brain', (
   for (const name of ['soyo_think', 'soyo_action_brain', 'soyo_consult']) assert.match(runtime.guard({ agent, name }), /CAPABILITY_DENIED/);
 });
 
-test('role and executor share only image read/recall and the optional drawing extension', () => {
+test('owner lanes share exactly scene stickers, image read/recall and the drawing extension', () => {
   const character = bound(owner), action = bound(owner, 'action');
   const overlap = [...character.runtime.exposed(character.agent)].filter(name => action.runtime.exposed(action.agent).has(name));
-  assert.deepEqual(overlap.sort(), ['read_image','soyo_draw_image','soyo_image_status','soyo_recall_images'].sort());
+  assert.deepEqual(overlap.sort(), ['read_image','soyo_draw_image','soyo_image_status','soyo_recall_images','soyo_sticker'].sort());
+  assert.match(action.runtime.guard({agent: action.agent, name: 'soyo_attach_image'}), /CAPABILITY_DENIED/);
+});
+
+test('sticker tool and memory alias honor scene grants and cannot claim platform delivery', () => {
+  const ordinary = { ...owner, route_id: 'qq-private-100002', sender_id: '100002', target_id: '100002' };
+  for (const lane of ['character', 'action']) {
+    for (const scene of [owner, ownerGroup, publicScene, ordinary]) {
+      const {runtime, agent} = bound(scene, lane);
+      assert.equal(runtime.exposed(agent).has('soyo_sticker'), scene !== ordinary);
+      if (scene === ordinary) assert.match(runtime.guard({agent, name: 'soyo_sticker'}), /CAPABILITY_DENIED/);
+      if (lane === 'character' && scene !== ordinary)
+        assert.match(runtime.guard({agent, name: 'soyo_sticker'}), /先调用 soyo_think/);
+      for (const name of ['soyo_sticker', 'soyo_memory']) {
+        const check = op => runtime.argumentGuard({agent, name}, {action: 'sticker', op});
+        assert.throws(() => check('mark_sent'), /CAPABILITY_DENIED/);
+        if (scene === ordinary) assert.throws(() => check('pool'), /CAPABILITY_DENIED/);
+        else if (lane === 'action' || name === 'soyo_sticker') assert.doesNotThrow(() => check('pool'));
+      }
+    }
+  }
 });
 
 test('public execution cannot inherit root or private management from message text', () => {

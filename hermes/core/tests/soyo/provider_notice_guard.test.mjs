@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // A provider diagnostic is not the character's reply. These contracts pin the
-// exact banner that reached a real QQ chat so it can never be published again,
+// diagnostic format with synthetic request identifiers,
 // while ordinary role-play prose (which may mention errors in her own voice)
 // still travels.
 import test from 'node:test';
@@ -13,13 +13,13 @@ import { isProviderNotice } from '../../soyo/dsh/host/reply-publication.mjs';
 const source = await readFile(new URL('../../soyo/dsh/host/qq-native.mjs', import.meta.url), 'utf8');
 
 
-test('the exact banner that leaked into a real chat is refused', () => {
+test('a full vendor failure banner is refused', () => {
   const leaked = `AI provider temporarily unavailable
 ----
-Request ID: req_ba25f381
-Ref: 0.1794214234610
+Request ID: req_00000000
+Ref: 0.0000000000000
 UpstreamResponseCode: N/A
-Model: deepseek-v4.1-flash
+Model: fixture-model
 ----
 - The AI provider failed to process your request (temporary server issue or oversized prompt).
 - This was retried automatically.
@@ -63,8 +63,12 @@ test('her own words about a failure are still published', () => {
 test('the final publication path actually consults the guard', () => {
   // Regression: the guard must be wired into the suppression branch, not merely
   // defined. Without this, the definition is dead code.
-  const branch = source.slice(source.indexOf('} else if (trace.end?.data?.reason?.kind'),
-    source.indexOf('provider_notice_withheld') + 40);
-  assert.match(branch, /isProviderNotice\(text\)/);
-  assert.match(branch, /provider_notice_withheld/);
+  const reason = source.indexOf("job.reason = 'provider_notice_withheld'");
+  assert.ok(reason > 0);
+  const start = source.lastIndexOf('} else if (', reason);
+  const branch = source.slice(start, source.indexOf('} else {', reason));
+  assert.match(branch, /trace\.end\?\.data\?\.reason\?\.kind !== 'completed'/);
+  assert.match(branch, /\|\|\s*isProviderNotice\(text\)\s*\|\|[^{}]*\)\s*\{[^{}]*job\.state = 'suppressed'/);
+  assert.match(branch, /if \(isProviderNotice\(text\) && job\.reason === 'completed'\) job\.reason = 'provider_notice_withheld'/);
+  assert.doesNotMatch(branch, /job\.publication\s*=/);
 });

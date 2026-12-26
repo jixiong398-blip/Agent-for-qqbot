@@ -62,6 +62,7 @@ class ChannelConfig:
     reply_part_chars: int = 1800
     max_reply_parts: int = 64
     attachment_root: str = ""
+    social_group_ids: tuple[str, ...] = ()
 
 
 class SoyoQQChannel:
@@ -88,8 +89,9 @@ class SoyoQQChannel:
                 or not 1 <= config.max_reply_parts <= 64):
             raise ValueError("invalid channel account/media mode")
         self.config = ChannelConfig(account, config.media_mode, config.require_group_mention,
-                                     float(config.chunk_delay_seconds), config.reply_part_chars,
-                                     config.max_reply_parts, str(config.attachment_root or ""))
+                                      float(config.chunk_delay_seconds), config.reply_part_chars,
+                                      config.max_reply_parts, str(config.attachment_root or ""),
+                                      tuple(str(group_id) for group_id in config.social_group_ids))
         self._worker_lock = threading.RLock()
         self._inbound_lock = threading.RLock()
         self._send_lock = threading.RLock()
@@ -201,11 +203,12 @@ class SoyoQQChannel:
                     continue
             if skip is not None and skip(envelope):
                 continue
-            if (envelope.message_type == "group" and self.config.require_group_mention
-                    and (envelope.historical or envelope.account_id not in envelope.mentioned_account_ids)):
-                # Keep authorized context locally, never POST it for an agent
-                # to judge. Quoted replies/@all/plain names are not self @s.
-                # Historical @s are context too, not restart reply obligations.
+            group_without_mention = (envelope.message_type == "group"
+                                     and envelope.account_id not in envelope.mentioned_account_ids)
+            if (envelope.message_type == "group" and envelope.historical) or (
+                    group_without_mention and self.config.require_group_mention
+                    and (envelope.target_id not in self.config.social_group_ids
+                         or (blob.get("metadata") or {}).get("at_all_segments"))):
                 self.journal.append("inbound_context_only", {"item": blob})
                 self.journal.finish_inbound(path, envelope, "context_only")
                 self.counters.inc("inbound_context_only")
@@ -214,7 +217,11 @@ class SoyoQQChannel:
                 result = self._host_result(host.post_event(envelope.as_dict()))
             except Exception as error:
                 result = PortResult("retry", error=type(error).__name__)
-            if result.accepted or result.rejected:
+            if result.kind == "context_only":
+                self.journal.append("inbound_context_only", {"item": blob, "reason": result.payload.get("reason")})
+                self.journal.finish_inbound(path, envelope, "context_only")
+                self.counters.inc("inbound_context_only")
+            elif result.accepted or result.rejected:
                 outcome = "submitted" if result.accepted else "host_rejected"
                 self.journal.append("inbound_" + outcome, {
                     "event_id": envelope.event_id, "route_id": envelope.route_id,
@@ -359,11 +366,16 @@ class SoyoQQChannel:
         reported = 0
         processed = 0
         budget = self._limit(limit)
-        for path in self.journal.spool_list("receipts"):
+        window = float(self.config.receipt_replay_window_seconds
+                       if getattr(self.config, "receipt_replay_window_seconds", None) is not None else 86400)
+        since = self._now() - max(60.0, window)
+        for path in self.journal.spool_paths("receipts", since=since):
             if processed >= budget:
                 break
             blob = self._read_spool(path, "receipts")
-            if blob is not None and self._due(blob):
+            if (blob is not None
+                    and blob.get("report_state") not in ("reported", "rejected", "blocked")
+                    and self._due(blob)):
                 processed += 1
                 reported += int(self._post_saved_receipt(host, path, blob))
         return reported

@@ -84,8 +84,28 @@ export async function apply(ctx, config) {
   if (config.remoteSettings) ctx.effect(() => ctx.on('webserver/index-inject', rows => {
     rows.push({ kind: 'global', name: '__SOYO_DSH_REMOTE_SETTINGS__', value: { enabled: true, origin } });
   }));
-  // This capability is kept inside the trusted host, never printed or placed in a network URL.
-  const nativeLaunchPath = new URL(ctx.connection.authenticatedUrl('http://127.0.0.1/')).search;
+  // Only the native token provider may mint a cookie. Its launch query is
+  // confined to an in-process request after the ingress admits the caller.
+  const rejectionOf = req => typeof ctx.connection.admit === 'function'
+    ? ctx.connection.admit(req).rejection : ctx.connection.requestRejection(req);
+  const authorizeIndex = async (req, res) => {
+    const request = { method: 'GET', headers: req.headers, socket: req.socket };
+    if (typeof ctx.connection.authorizeIndex === 'function') {
+      const launch = new URL(ctx.connection.authenticatedUrl(origin + '/'));
+      return ctx.connection.authorizeIndex({ ...request, url: '/' + launch.search }, res);
+    }
+    if (!ctx.connection.isTrustedRequest(req)) return reply(res, 403, 'Forbidden authority.');
+    const entries = [];
+    ctx.emit(ctx.webServer, 'webserver/entry-url', origin + '/', entries);
+    const entry = entries.find(row => row.label === 'dsh web');
+    if (!entry) return reply(res, 503, 'DSH authentication unavailable.');
+    const launch = new URL(entry.url);
+    if (launch.origin !== origin || launch.pathname !== '/' || !launch.searchParams.has('token')) {
+      return reply(res, 503, 'DSH authentication unavailable.');
+    }
+    await ctx.waterfall(ctx.webServer, 'webserver/request', { ...request, url: '/' + launch.search }, res,
+      async () => reply(res, 503, 'DSH authentication unavailable.'));
+  };
   const sockets = new Set();
   let attempts = 0, windowStart = Date.now();
 
@@ -121,15 +141,15 @@ export async function apply(ctx, config) {
       }
       // Only after a same-origin key POST, let native Connection mint its own authority-bound cookie.
       // Synthetic request stays in process: no token URL, no proxy log, no custom owner/session identity.
-      ctx.connection.authorizeIndex({ method: 'GET', url: '/' + nativeLaunchPath, headers: req.headers }, res);
+      await authorizeIndex(req, res);
       return;
     }
-    const rejection = ctx.connection.requestRejection(req);
+    const rejection = rejectionOf(req);
     if (rejection !== undefined) {
       // Direct local entry: the native Host/Origin fence must already
       // have passed (401, never 403). Bootstrap only the index, never an API/WS.
       if (!requireAccessKey && rejection === 401 && req.method === 'GET' && path.pathname === '/') {
-        ctx.connection.authorizeIndex({ method: 'GET', url: '/' + nativeLaunchPath, headers: req.headers }, res);
+        await authorizeIndex(req, res);
         return;
       }
       reply(res, rejection, rejection === 401 && req.method === 'GET' && path.pathname === '/' ? LOGIN : 'Authentication required.');
@@ -152,7 +172,7 @@ export async function apply(ctx, config) {
   // Native Typert streams use a shared authenticated mux WebSocket, not only HTTP/SSE.
   server.on('upgrade', (req, socket, head) => {
     if (!trustedPeer(req.socket.remoteAddress) || req.headers.host !== authority || req.url !== '/api/remote.mux' ||
-        req.method !== 'GET' || ctx.connection.requestRejection(req) !== undefined) {
+        req.method !== 'GET' || rejectionOf(req) !== undefined) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return;
     }
     const upstream = http.request({ hostname: '127.0.0.1', port: localPort, path: req.url,

@@ -168,6 +168,41 @@ class SoyoQQJournal:
                 self.write_json(path, value)
         return path
 
+    def spool_count(self, bucket: Bucket) -> int:
+        """Count queued files without opening any of them (status path)."""
+
+        directory = self._directory_for(bucket)
+        try:
+            with os.scandir(directory) as entries:
+                return sum(1 for entry in entries
+                           if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False))
+        except FileNotFoundError:
+            return 0
+
+    def spool_paths(self, bucket: Bucket, since: float = 0.0) -> list[Path]:
+        """Cheap listing for high-frequency replay; never parses file bodies.
+
+        Receipts are durable audit records and accumulate forever, so a replay
+        loop must not re-read every historical file on each poll.  Pending or
+        retrying records are rewritten by their retry path and therefore pass
+        a recent-mtime window; old reported records do not.
+        """
+
+        directory = self._directory_for(bucket)
+        entries = []
+        for path in directory.iterdir():
+            if not path.is_file() or path.suffix != ".json":
+                continue
+            try:
+                modified = path.stat().st_mtime_ns
+            except OSError:
+                continue
+            if modified / 1_000_000_000 < since:
+                continue
+            entries.append((modified, path.name, path))
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in entries]
+
     def spool_list(self, bucket: Bucket) -> list[Path]:
         directory = self._directory_for(bucket)
         paths = sorted((path for path in directory.iterdir()
@@ -345,8 +380,8 @@ class SoyoQQJournal:
     def health_snapshot(self) -> dict[str, Any]:
         return {
             "uptime_seconds": round(max(0.0, time.time() - self.started_at), 1),
-            "spool_inbound": len(self.spool_list("inbound")),
-            "spool_receipts": len(self.spool_list("receipts")),
+            "spool_inbound": self.spool_count("inbound"),
+            "spool_receipts": self.spool_count("receipts"),
             "publication_fences": len(list(self.attempts_root.glob("*.json"))),
             "process_lock_held": self._lock_fd is not None,
         }

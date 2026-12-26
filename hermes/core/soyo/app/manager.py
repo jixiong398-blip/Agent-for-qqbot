@@ -239,6 +239,18 @@ class Manager:
             if self._same_process(self.retained.get("web", {})) or self._same_process(self.retained.get("gateway", {})):
                 raise ValueError("Native services already owned; use explicit stop/restart")
             native, profile = render(self.home, self.config, runtime["directory"])
+            # Retention runs before the Host opens any session.  Moving logs
+            # while the workspace header index is live would force a full
+            # re-index for every archived child.
+            try:
+                from .retention import apply_retention, describe
+                started = time.monotonic()
+                summary = apply_retention(self.home, self.config)
+                if summary.get("total"):
+                    self.log("manager", "session retention: " + describe(summary)
+                             + f" ({time.monotonic() - started:.1f}s)")
+            except Exception as error:
+                self.log("manager", "session retention deferred: " + type(error).__name__)
             # DSH's first start resolves and compiles a large ESM/plugin graph.
             # A stable V8 compile cache cuts repeated cold starts substantially
             # and does not contain user data or credentials.
@@ -334,7 +346,6 @@ class Manager:
                     raise ValueError("Normal QQ is running; exit it manually before starting NapCat")
                 command = [str(Path(os.environ["SystemRoot"]) / "System32/cmd.exe"), "/d", "/c", "napcat.bat"]
         elif service == "live2d":
-            settings = self.config["live2d"]
             installed = read_json(self.home / 'private/live2d-runtime.json', default={})
             if not installed: raise ValueError('Run install-live2d before starting this optional module')
             directory = Path(installed['directory'])
@@ -347,9 +358,7 @@ class Manager:
         if service == 'live2d':
             extra.update(LIVE2D_PORT=str(self.config['live2d_port']),
                 LIVE2D_CONTROL_KEY=(self.home / 'private/live2d-key').read_text(encoding='ascii').strip(),
-                LIVE2D_MODELS_DIR=self.config['live2d'].get('models_directory') or str(self.home / 'live2d/models'),
-                LIVE2D_MANIFEST_URL=self.config['live2d'].get('manifest_url') or '',
-                LIVE2D_DECRYPT_SCRIPT=str(directory / 'tools/decrypt_cvpkg.py'), SOYO_PYTHON=installed.get('python') or sys.executable)
+                LIVE2D_MODELS_DIR=self.config['live2d'].get('models_directory') or str(self.home / 'live2d/models'))
         self.spawn(service, command, cwd=directory, env=worker_environment(extra=extra))
         return self.status()
 

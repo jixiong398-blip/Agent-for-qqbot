@@ -1,7 +1,29 @@
 # 原生运行时更新与恢复
 
-> 当前版本为 **1.1.3**，请从 Releases 下载同平台新包。旧 Hermes / 0.x 已停更，历史 tag 保留不改。
+> **1.2.0** 的 Windows / Linux x64 预构建包已包含新内核。旧 Hermes / 0.x 已停更。
 > 新链路的验证边界见 [MIGRATION.md](MIGRATION.md)，旧版历史变更在 [CHANGELOG.md](CHANGELOG.md)。
+
+## 从 1.1.3 升级到 1.2.0
+
+1. 停止本实例并确认没有其他 writer。离线备份整个私有实例，至少包括配置、凭据、人格、`memory/`（连同 SQLite 的 WAL/SHM）、`sessions/`、`qq-native/`、`qq-channel/`、`automation/`、媒体和已有归档。另存外部知识库并核对备份可读性。不要在运行中只复制主数据库文件。
+2. 核对 [1.2.0 下载页](https://github.com/jixiong398-blip/Agent-for-qqbot/releases/tag/v1.2.0) 的 `SHA256SUMS.txt`，完整解压到新目录。沿用原实例路径，运行新包 `update.bat` 或 `sh update.sh`，然后启动。不要混用两版的 Node、`node_modules`、Host 或 worker。建议先关闭 QQ 接入，在 Web 中确认配置，再按需启用。
+3. 原生语料库首次被新 worker 打开时会补齐 `cognition_batches` 的 `attempts`、`dispatched_at`、`retry_once` 等缺失字段。已有计数和失败证据保留；旧库已达到上限的批次继续停派。若需完整恢复，停机并还原同一时间点的程序和私有数据，防止重复发送。
+4. 可选 Live2D 查看器改用本地模型目录。自行备份有权使用的模型，按需重新安装查看器。旧配置中的 `manifest_url` 不再用于下载；更新不会替你迁移模型。
+5. 使用 Bandori 的用户请核对知识库目录和来源。增量同步会为新拉取或更新的文章生成 Markdown。已同步且未变化的旧 JSON 不会自动补建；如需重新导入，请保留原库和同步状态，在独立目录从已授权来源分批同步，核对后再切换知识库目录。
+
+### 仅为已排查的单个失败批次放行
+
+先核对渠道错误、预算、网关和配置，确认已恢复并得到操作者授权。停 Host、做备份，再用只读 SQLite 查看器核对 `memory/qq-corpus.db` 中的 `id`、`state`、`attempts` 和 `retry_once`。仅适用于状态为 `failed`、次数至少 3、尚未放行且未被后续结算覆盖的批次。保持库和错误详情私有。
+
+在 `hermes/core` 下用实例 Python 执行，替换下列占位符：
+
+```text
+python -m scripts.retry_cognition_batch --db "<语料库绝对路径>" --batch-id "<64 位小写十六进制批次 ID>" --expect-attempts <当前次数>
+```
+
+命令只写入指定行的 `retry_once=1`，不会立即调用模型。恢复在线后，下一次派发会消耗许可并增加原次数。再次失败会停派。若命令拒绝，请重新核对状态；不要清零、批量改库、删除失败记录或手动推进水位。3 次限制针对自动派发；模型多步调用、HTTP 重试及人工放行仍可能产生额外费用。
+
+派发计数在模型执行前写入。如果持久化期间网关失联，已占用的次数保留，Host 暂停这次执行。耗尽的批次会阻挡同一记忆域后续批次，其他域可继续整理。升级后请同时更换 Host 与 worker，避免新旧处理逻辑混用。
 
 ## 从旧 Hermes 迁移
 

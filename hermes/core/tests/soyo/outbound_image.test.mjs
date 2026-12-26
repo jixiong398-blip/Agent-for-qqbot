@@ -72,7 +72,7 @@ test('recent images are newest-first, extension-bounded and root-confined', asyn
   assert.equal(rows[0].path, newer);
   assert(rows.every(row => row.bytes === PNG.length || row.bytes === PNG.length + 4));
 });
-test('built-in sticker names resolve inside the sticker root and unknown names fall back to tea', async () => {
+test('built-in sticker names resolve inside the sticker root and unknown names fail closed', async () => {
   const { resolveSticker, stripStickerMarkers } = await import('../../soyo/dsh/host/outbound-image.mjs');
   // Platform-neutral: the contract is ''inside the given root'', not a POSIX path.
   const root = join(tmpdir(), 'stickers');
@@ -80,9 +80,9 @@ test('built-in sticker names resolve inside the sticker root and unknown names f
   assert.equal(resolveSticker('兴奋', root), join(root, 'soyo_chibi_excited.gif'));
   assert.equal(resolveSticker('难过', root), join(root, 'soyo_chibi_sad.jpg'));
   assert.equal(resolveSticker('拜托', root), join(root, 'soyo_chibi_clasp.jpg'));
-  assert.equal(resolveSticker('something-else', root), join(root, 'soyo_chibi_tea.jpg'));
+  assert.equal(resolveSticker('something-else', root), null);
   assert.equal(resolveSticker('', root), null);
-  assert.equal(stripStickerMarkers('濂界殑\n\n[sticker:excited]'), '濂界殑');
-  assert.equal(stripStickerMarkers('濂界殑 [sticker:excited'), '濂界殑');
-  assert.equal(stripStickerMarkers('鍙湁琛ㄦ儏 [sticker:寮€蹇僝'), '鍙湁琛ㄦ儏');
+  assert.equal(stripStickerMarkers('好的\n\n[sticker:excited]'), '好的');
+  assert.equal(stripStickerMarkers('好的 [sticker:excited'), '好的');
+  assert.equal(stripStickerMarkers('只有表情 [sticker:开心'), '只有表情');
 });

@@ -15,5 +15,5 @@
 适配片段不是可独立执行的 JS 模块，须用最终生成的 `client.js` 验证。
 当前实际构建与浏览器验证范围见根目录 `VALIDATION.md`；生成 hash 不代替完整 UI / 许可验收。
 
-宿主要求完整固定 fork `0.2.1-rc.2` / `5713aab7963851d1a87482058c33c4af0e1c2ff8`。
+宿主要求完整固定 fork `0.2.3-alpha.3` / `66866084ca25d67f76571c01122fe993b05dc4c2`。
 统一安装器装配本地 manifests 与 client roster，不混装官方 npm 宿主与局部 fork UI。

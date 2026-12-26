@@ -61,7 +61,8 @@ def test_sticker_pool_excludes_photos_and_market_sticker_can_be_kept(tmp_path: P
     assert {item["kind"] for item in listing["candidates"]} == {"custom", "market"}
     market = next(item for item in listing["candidates"] if item["kind"] == "market")
     kept = call(config, {**group, "action": "sticker", "op": "keep", "fingerprint": market["candidate"],
-                         "name": "臭", "note": "嫌弃的时候"})
+                         "name": "臭", "note": "嫌弃的时候", "looked": True,
+                         "look_evidence": "read_image:sticker-1:2"})
     assert kept["state"] == "kept"
     resolved = call(config, {**group, "action": "sticker", "op": "resolve", "name": "臭"})
     assert resolved["kind"] == "market" and resolved["emoji_id"] == "e" * 32
@@ -276,6 +277,9 @@ def test_cdn_http_get_never_receives_the_onebot_bearer(tmp_path):
     seen = []
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            # Drain the request before closing the HTTP/1.0 connection. An
+            # unread POST body can reset the Windows socket before the reply.
+            assert json.loads(self.rfile.read(int(self.headers['Content-Length']))) == {'file': 'fixture-file-id'}
             seen.append(("POST", self.headers.get("Authorization")))
             body = json.dumps({"retcode": 0, "data": {"url": f"http://127.0.0.1:{self.server.server_port}/image"}}).encode()
             self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)

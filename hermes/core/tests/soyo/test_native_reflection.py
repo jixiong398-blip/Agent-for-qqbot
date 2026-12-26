@@ -41,6 +41,9 @@ def test_only_applied_public_own_state_can_cross_scenes_and_it_decays(tmp_path,m
         assert value['tone']=='curious' and value['intensity']==.4
         assert not any(key in value for key in ('body','thought','route','sender','source_text','session_id'))
         assert native_reflection.shared_affect(db,clock[0]+7201) is None
+        db.execute("INSERT INTO message_flags(route,event_id,flag,created_at) VALUES(?,?,'recalled',?)",
+                   (env['route_id'], env['event_id'], clock[0]))
+        assert native_reflection.shared_affect(db,clock[0]+1800) is None
 
 
 def test_private_role_affect_never_enters_public_shared_projection(tmp_path,monkeypatch):

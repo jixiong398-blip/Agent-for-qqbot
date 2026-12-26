@@ -1,7 +1,7 @@
 # Agent-for-qqbot：用户 AI 操作指南
 
 先读 [README.md](README.md)、[MIGRATION.md](MIGRATION.md) 与
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。当前版本为 **1.1.3**；旧 Hermes / 0.x 停更。
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。以下维护说明适用于 **1.2.0**。
 
 ## 入口与数据边界
 
@@ -36,9 +36,11 @@ Windows 通过相应 bat 或 bootstrap.ps1，Linux 通过 sh wrapper / Python 3.
 - 不把 venv、node_modules、NapCat 账号配置、数据库、日志、knowledge vault 或私有 home 打进源码包。
 - 绘图凭据独立于双脑模型，默认仅主人；失败或超时可能已计费，不自动重试。开放群绘图不扩大主机或其他场景的数据权限。
 - QQ 阶段正文必须来自已成功提交的 assistant 消息；不要将 reasoning、工具结果或供应商错误当作可发送正文。
+- 保持真实 @ 的默认群聊准入；未经用户指定，不开启额外群参与、定时开题、知识共享或外站同步。两个脑都不能自行记账表情包发送次数。
+- 记忆整理每批最多自动派发 3 次，失败后等待 5 / 10 分钟，离线或 45 秒缺少在线同步暂停。不要用重启、强制检查或清零来处理费用异常。仅在用户授权、确认恢复、停机备份后，按 [UPGRADE.md](UPGRADE.md) 放行一个指定失败批次一次。
+- 备份包括 SQLite 及其附属文件、会话和归档、消息与回执账本。不要裁剪未完成任务或用旧版替换已迁移的库。
 
 ## 当前验收状态
 
-新授权已覆盖此前仅静态检查的约束；Windows / WSL 独立实例安装、原生 Web、双脑本地模型回合和重启恢复已验证。
-真实 QQ、外部发送和用户原有部署不在此次验证范围。具体通过项和未验证项以 MIGRATION 为准。
-1.1.3 预构建包位于仓库 Releases。后续提交、推送、tag、Release 和部署仍需使用者明确授权，不能由安装或测试隐式触发。
+按 [VALIDATION.md](VALIDATION.md) 区分本次合成验证、历史成品包和真实平台验收。真实 QQ、外部发送和用户原有部署不在此次验证范围。
+1.2.0 预构建包位于仓库 Releases。后续提交、推送、tag、Release 和部署仍需使用者明确授权，不能由安装或测试隐式触发。

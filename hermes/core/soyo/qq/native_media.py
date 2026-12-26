@@ -12,6 +12,12 @@ if __package__:
     from .native_tools import read_media
     from .media_cache import lookup as cached_media
 else:
+    # The deployed Host invokes this module as a file, not with ``-m``.  Keep
+    # direct worker imports equivalent to native_memory.py and the packaged
+    # supervisor's explicit core-root contract.
+    _core_root = str(Path(__file__).resolve().parents[2])
+    if _core_root not in sys.path:
+        sys.path.insert(0, _core_root)
     from native_tools import read_media
     from media_cache import lookup as cached_media
 

@@ -16,6 +16,7 @@ await mkdir(hostRoot, { recursive: true });
 await copyFile(new URL('qq-data.mjs', sourceRoot), join(hostRoot, 'qq-data.mjs'));
 await copyFile(new URL('platform.mjs', sourceRoot), join(hostRoot, 'platform.mjs'));
 await copyFile(new URL('qq-composition.mjs', sourceRoot), join(hostRoot, 'qq-composition.mjs'));
+await writeFile(join(hostRoot, 'session-seed.mjs'), 'export function titledSessionSeed() { throw Error("No session should be created"); }\n');
 // qq-data's project path does not call DSH message/decorator APIs. Provide
 // only the import-level surface in the scratch runtime instead of borrowing a
 // production release or requiring a full DSH dependency installation.
@@ -29,7 +30,7 @@ await writeFile(join(llm, 'index.mjs'), 'export const createMessage = value => v
 await writeFile(join(typert, 'index.mjs'),
   'export class TypertRemoteService { constructor(ctx, name) { this.ctx = ctx; this.name = name; } }\n' +
   'export const Remote = () => {};\n');
-const { QQData } = await import(`file://${join(hostRoot, 'qq-data.mjs')}`);
+const { QQData, receiptId } = await import(`file://${join(hostRoot, 'qq-data.mjs')}`);
 
 test('ambient projection advances native cursor without writing DSH session history', async () => {
   const path = join(probeRoot, 'scenes.json');
@@ -59,4 +60,24 @@ test('ambient projection advances native cursor without writing DSH session hist
   // No sessionQuery/sessionPersistence/session append methods are supplied to
   // this object. Reaching this assertion proves ambient projection did not
   // require or invoke a DSH transcript write boundary.
+});
+
+test('QQ receipt deduplication reuses the loaded prefix and reads the new suffix', () => {
+  const data = new QQData({}, {}, async () => ({}), new Map());
+  const row = event_id => ({ route_id: 'qq-group-123456', event_id, occurred_at: 20, sender_id: '100002', text: event_id });
+  const [current, old, newer, fresh] = ['current', 'old', 'newer', 'fresh'].map(row);
+  const used = entry => ({ type: 'user/message', data: { source: { receipt: receiptId(entry) } } });
+  const events = [used(old), { type: 'compaction/summary' }];
+  const reads = [];
+  const session = { get seq() { return events.length; }, snapshotEvents(start, end) {
+    reads.push([start, end]); return events.slice(start, end);
+  } };
+  const visible = (s, recent) => data.firstInputs({ session: s }, current, { recent }).map(message => message.source.receipt);
+
+  assert.deepEqual(visible(session, [old, newer, current]), [receiptId(newer)]);
+  events.push(used(newer));
+  assert.deepEqual(visible(session, [old, newer, fresh, current]), [receiptId(fresh)]);
+  assert.deepEqual(visible(session, [old, fresh]), [receiptId(fresh)]);
+  assert.deepEqual(reads, [[0, 2], [2, 3]]);
+  assert.deepEqual(visible({ seq: 0 }, [old]), [receiptId(old)], 'an independent session does not share the index');
 });

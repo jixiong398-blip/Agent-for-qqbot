@@ -4,7 +4,7 @@
 只监听实例配置的回环地址，要求私有密钥、Host/同源/CSRF；没有 Hermes backend 选择或 unit 默认值。
 
 插件导航到显式配置的干净 URL，不 iframe、不向浏览器注入密钥；原生 DSH Web 有自己的认证。
-固定 `0.2.1-rc.2` fork 的工具注册和客户端 module loader 用于接线。
+使用 `0.2.3-alpha.3` fork 的工具注册和客户端 module loader。
 
 `soyo_dashboard` 的会话白名单来自部署，不从模型参数/群昵称判断。默认安装仅授权明确的
 本机 owner Session 读取绑定状态与控制台日志，`controlSessionIds` 为空，模型不能重启 supervisor。

@@ -25,6 +25,11 @@ await mkdir(hostRoot, { recursive: true });
 for (const name of ['qq-data.mjs', 'platform.mjs', 'qq-composition.mjs']) {
   await copyFile(new URL(name, sourceRoot), join(hostRoot, name));
 }
+await writeFile(join(hostRoot, 'session-seed.mjs'), `export function titledSessionSeed(ctx, id, meta, title) {
+  const session = ctx.sessions.prepare(id, { meta });
+  session.append('session/title', { title });
+  return session;
+}`);
 const llm = join(probeRoot, 'node_modules/@deepseek-ai/dsh-llm');
 const typert = join(probeRoot, 'node_modules/@deepseek-ai/dsh-typert-protocol');
 await mkdir(llm, { recursive: true });
@@ -77,7 +82,7 @@ const store = () => {
       },
       sessions: { prepare: (id, options) => {
         const events = [];
-        return { header: { id, isSeeded: false, cwd: options.meta.cwd },
+         return { header: { id, isSeeded: false, ...options.meta },
           append: (type, data) => events.push({ type, data }),
           snapshotEvents: () => events };
       } },
@@ -127,7 +132,7 @@ test('a session bound to another preset rotates with a distinct reason', async (
   const world = store();
   const value = new QQData(world.ctx, config, async () => ({}), new Map());
   value.path = join(probeRoot, 'scenes-b.json');
-  const standardId = liveSessionId();
+  const standardId = 'soyo-qq-previously-rotated';
   world.sessions.set(standardId, { header: { id: standardId, isSeeded: false,
     cwd: join(probeRoot, 'ws/qq'), agentPreset: 'standard' }, events: [] });
   value.scenes.set(route.route_id, scene(standardId));
@@ -137,6 +142,7 @@ test('a session bound to another preset rotates with a distinct reason', async (
   assert.equal(updated.recovery_reason, 'agent_preset_conflict');
   assert.equal(updated.preset_rotation.previous_preset, 'standard');
   assert.notEqual(updated.session_id, standardId);
+  assert.equal(world.sessions.get(updated.session_id).header.agentPreset, QQ_AGENT_PRESET_ID);
 });
 
 test('rotation is stable across restarts and does not churn the session id', async () => {

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from soyo.platform import private_fchmod
+from soyo.platform import is_link, private_fchmod
 import sys
 import time
 import re
@@ -17,12 +17,14 @@ from xml.etree import ElementTree
 import httpx
 
 
-def save(path: Path, value) -> None:
+def save_text(path: Path, text: str) -> None:
     temporary = path.with_name(path.name + "." + str(os.getpid()) + ".tmp")
+    if is_link(path.parent) or is_link(path):
+        raise ValueError('bandori_linked_output')
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with temporary.open("x", encoding='utf-8') as file:
         private_fchmod(file.fileno(), 0o600)
-        json.dump(value, file, ensure_ascii=False)
+        file.write(text)
         file.flush()
         os.fsync(file.fileno())
     os.replace(temporary, path)
@@ -32,9 +34,28 @@ def save(path: Path, value) -> None:
         finally: os.close(directory)
 
 
+def save(path: Path, value) -> None:
+    save_text(path, json.dumps(value, ensure_ascii=False))
+
+
 def article_text(value):
     # Site watermarks/format controls are not article content or evidence weight.
     return '\n'.join(line.strip() for line in re.sub('[\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]', '', value).splitlines() if line.strip())
+
+
+def project_article(root: Path, page: dict) -> Path:
+    """Publish only the current article to the vault; versions stay JSON-only."""
+    url = page['url']
+    source = urlsplit(url)
+    if source.scheme != 'https' or not source.hostname or source.username or source.password:
+        raise ValueError('explicit_https_knowledge_source_required')
+    key = hashlib.sha256(url.encode()).hexdigest()
+    text = article_text(page['text'])
+    title = page.get('title') or source.path.rsplit('/', 1)[-1]
+    stamp = datetime.fromtimestamp(page['fetched_at'], timezone.utc).isoformat()
+    path = root / 'articles' / (key + '.md')
+    save_text(path, f'---\nsource: {source.hostname}\nurl: {url}\nsynced_at: {stamp}\n---\n\n# {title}\n\n{text}\n')
+    return path
 
 
 def bandori_sync(config, args):
@@ -60,7 +81,7 @@ def bandori_sync(config, args):
     if source.scheme != 'https' or not source.hostname or source.username or source.password or source.query or source.fragment or source.path not in ('', '/'):
         raise ValueError('explicit_https_knowledge_source_required')
     language = str(config.get('bandori_language') or 'zh-Hans')
-    sections = config.get('bandori_article_sections') or ['bands', 'songs', 'events', 'news', 'releases', 'voice-actors', 'characters', 'venues']
+    sections = config.get('bandori_article_sections') or ['bands', 'songs', 'events', 'news', 'releases', 'voice-actors', 'character', 'characters', 'venues']
     sitemap_path = str(config.get('bandori_sitemap_path') or '/sitemap.xml')
     if not sitemap_path.startswith('/') or sitemap_path.startswith('//'): raise ValueError('source_relative_sitemap_required')
     def permitted(url):
@@ -143,6 +164,7 @@ def bandori_sync(config, args):
             page = {'url':url, 'lastmod':modified, 'title':title, 'text':text, 'fetched_at':time.time(),
                     'content_sha256':hashlib.sha256(text.encode()).hexdigest(), 'source_quality':'article-route-text'}
             save(current, page)
+            project_article(root, page)
             state['lastmod'][url] = modified; state['fetched_at'][url] = page['fetched_at']
             save(state_path, state)  # Each real artifact/state pair is durable before proceeding.
             receipts.append({'url':url, 'relative_path':'native-pages/'+key+'.json',

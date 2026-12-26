@@ -59,6 +59,32 @@ test('scene scheduler batches same-scene bursts and preserves every source event
   scheduler.close();
 });
 
+test('private bursts wait for quiet up to the deadline, with no extra delay on groups', async t => {
+  let now = 10000;
+  t.mock.method(Date, 'now', () => now);
+  const started = [];
+  const scheduler = new SceneScheduler({ run: async job => started.push(job.input_keys), save: async () => {} });
+  t.after(() => scheduler.close());
+  const job = (key, age) => ({ key, envelope: envelope(key), queued_at: now - age,
+    policy_epoch: 1, quiet_ms: 1500, max_wait_ms: 4000, state: 'queued' });
+  scheduler.queue = [job('first', 3999), job('last', 100), { ...job('group', 0), quiet_ms: 0, max_wait_ms: 0,
+    envelope: { ...envelope('group'), route_id: 'qq-group-fixture' } }];
+  await scheduler.pump();
+  assert.deepEqual(started, [['group']]);
+  now++;
+  await scheduler.pump();
+  assert.deepEqual(started, [['group'], ['first', 'last']]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(scheduler.running.size, 0);
+  scheduler.queue = [job('new', 1499), { ...job('different', 300), policy_epoch: 2 }];
+  await scheduler.pump();
+  assert.equal(started.length, 2);
+  now++;
+  await scheduler.pump();
+  assert.deepEqual(started[2], ['new']);
+  assert.deepEqual(scheduler.queue.map(item => item.key), ['different']);
+});
+
 test('scene scheduler can cancel a queued job without starting it', async () => {
   const saved = [];
   const started = [];

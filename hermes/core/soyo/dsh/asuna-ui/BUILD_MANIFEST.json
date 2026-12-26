@@ -13,7 +13,7 @@
   "client_artifact_sha256": "7494526c233c054103e279607863c6591b78344deea93ebe71b9291aa13fbd9e",
   "artifact_kind": "generated-from-pinned-retained-vendor",
   "build_executed_this_round": true,
-  "adapter_sha256": "ce0ab88e1171376b14c2294670ec6283dcff74e8fbafedc96ff0f4c612cf16ea",
+  "adapter_sha256": "a2b9cb0d1974b33e4ad49c80cf7905c8e0bbc4d0c5f71fbded8507163b8e24a2",
   "upstream_sections_sha256": {
     "thread": "c2a0b3fc1b33b91a310edd5b130bf4a5892267e612c5d9ffac4cb704d3c76840",
     "meters": "0a321fa42f4ef79b0298776e3ba9a5413cd38f0d09b5f5d85849def3c2d4c01e",

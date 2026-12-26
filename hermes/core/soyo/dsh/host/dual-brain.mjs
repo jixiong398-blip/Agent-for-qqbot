@@ -12,6 +12,7 @@ import { actionThread } from './action-view.mjs';
 import { CHARACTER_TOOL_NAMES, HOST_TOOL_NAMES, dualMode } from './role-runtime.mjs';
 import { COMMON_VOICE, TURN_VOICE, CHAT_VOICE, DUAL_DUTY, REVIEW_DUTY } from './character-prompt.mjs';
 import { mountNativeHostTools } from './native-host-tools.mjs';
+import { selectNativeToolView } from './native-tool-view.mjs';
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt';
 import { effectObservation } from './effect-observation.mjs';
 import { nextFeedbackDepth } from './feedback-depth.mjs';
@@ -88,7 +89,7 @@ export class DualBrain {
       // usable after restart; the operator alone decides whether to archive.
     }
     await this.loadWorks();
-    await this.pruneFinishedSessions();
+    this.pruneBatch();
     new BrainApi(this.ctx, this);
     const owners = new Set(this.config.collaborator?.owner_sessions || []);
     const attached = new WeakSet();
@@ -99,7 +100,7 @@ export class DualBrain {
     this.ctx.on('agent/created', ({ agent }) => attach(agent), { global: true });
     for (const agent of this.ctx.agents.list()) attach(agent);
     this.ctx.on('agent/pre-step', (payload, next) => payload.agent.id.startsWith('soyo-action-') && !this.runs.has(payload.agent.id) ? Promise.resolve({ kind: 'reject' }) : next(), { global: true });
-    this.ctx.effect(() => async () => { this.stopping = true; for (const handle of this.handles.values()) await handle.dispose(); });
+    this.ctx.effect(() => async () => { this.stopping = true; clearTimeout(this.pruneTimer); for (const handle of this.handles.values()) await handle.dispose(); });
   }
   /**
    * Durable explicit continuation registry. A QQ scene is not a project key:
@@ -227,7 +228,24 @@ export class DualBrain {
    * operator and archive the rest. Archiving also retires any explicit
    * continuation registry entry; it never deletes the task/session evidence.
    */
-  async pruneFinishedSessions(limit = VISIBLE_ACTION_SESSIONS) {
+  pruneBatch(budget = 4, delayMs = 5000) {
+    if (this.pruning || this.stopping) return;
+    this.pruning = true;
+    clearTimeout(this.pruneTimer);
+    this.pruneTimer = setTimeout(async () => {
+      try {
+        await this.pruneFinishedSessions(VISIBLE_ACTION_SESSIONS, budget);
+      } finally {
+        this.pruning = false;
+        if (!this.stopping) {
+          this.pruneTimer = setTimeout(() => this.pruneBatch(budget, 0), 5 * 60 * 1000);
+          this.pruneTimer.unref?.();
+        }
+      }
+    }, delayMs);
+    this.pruneTimer.unref?.();
+  }
+  async pruneFinishedSessions(limit = VISIBLE_ACTION_SESSIONS, budget = Infinity) {
     const groups = new Map();
     for (const task of this.tasks.values()) {
       if (!task.child_session_id) continue;
@@ -236,13 +254,33 @@ export class DualBrain {
     }
     const settled = [...groups.entries()].sort(([, left], [, right]) =>
       Math.max(...right.map(task => task.created_at || 0)) - Math.max(...left.map(task => task.created_at || 0)));
+    let archived = 0;
     for (const [index, [sessionId, tasks]] of settled.entries()) {
+      if (archived >= budget) break;
       if (index < limit || tasks.some(task => ['queued', 'starting', 'running', 'waiting_character'].includes(task.state)) ||
           tasks.some(task => this.handles.has(task.id)) || tasks.every(task => task.session_archived)) continue;
+      // A session moved by startup retention is already archived evidence;
+      // mark it once instead of rebuilding the workspace header index for a
+      // missing directory.
+      let present = true;
+      try { present = Boolean(await this.ctx.sessionPersistence.stat(sessionId)); }
+      catch { present = false; }
+      if (!present) {
+        let changed = false;
+        for (const task of tasks) {
+          if (task.session_archived) continue;
+          task.session_archived = true; task.reuse_ineligible = true; changed = true;
+          await this.save(task).catch(() => {});
+        }
+        if (changed) archived += 1;
+        continue;
+      }
       try {
         await this.retireSession(sessionId, 'visible_session_limit');
+        archived += 1;
       } catch { /* A still-live child keeps the session visible; never forced here. */ }
     }
+    return archived;
   }
   registerLane(kind, lane) {
     if (!['native-schedule', 'public-note-home'].includes(kind) || this.lanes.has(kind)) throw Error('Execution lane already registered or unsupported');
@@ -264,7 +302,6 @@ export class DualBrain {
     this.characterAgents.add(agent); this.register(agent.ctx, agent);
     if (dualMode(this.config)) {
         const allowed = new Set([...characterTools, ...extraTools]);
-        agent.ctx.tools.presentAs('native');
         if (!agent.ctx.tools.get('soyo_think', agent)) agent.ctx.tools.register(defineTool({ name: 'soyo_think',
           description: '记录一小段当前角色的回合心里话，不向外部平台发送。', parameters: { thought: { type: 'string', required: true } }, output,
           execute: args => {
@@ -273,12 +310,8 @@ export class DualBrain {
           } }));
         if (restrictTools) {
           agent.ctx.tools.guard(exec => allowed.has(exec.name) ? undefined : 'ROLE_DUTY: 请委托行动脑执行，角色只决策/表达');
-          agent.ctx.on('system-prompt/assemble', async (_assembly, { agent: current }, next) => {
-            const assembly = await next();
-            return current?.id === agent.id && Array.isArray(assembly.tools)
-               ? { ...assembly, tools: assembly.tools.filter(tool => allowed.has(tool.name)) } : assembly;
-          });
         }
+        selectNativeToolView(agent.ctx, agent, restrictTools ? () => allowed : undefined);
         agent.ctx.systemPrompt.section({ name: 'soyo:dual-duties', order: 108, interpolate: false,
           text: [COMMON_VOICE, TURN_VOICE, CHAT_VOICE, restrictTools ? DUAL_DUTY :
             '当前是部署明确配置的主人本地调试窗口，可直接使用 standard preset 提供的完整工具与命令，也可委托行动脑。执行范围以主人当前任务和真实工具回执为准。'].join('\n') });
@@ -388,6 +421,9 @@ export class DualBrain {
     if (queueable) this.queueAdmissions.add(task.id);
     let persisted = false;
     try {
+      // Charge the durable batch budget before either the queue or the
+      // immediate executor can start a model turn. Fail closed on worker loss.
+      if (actor.kind === 'memory-roll') await internal.beforeDispatch(task.id);
       await this.save(task);
       persisted = true;
       // A scheduled/note role must know it has delegated before its first turn
@@ -585,14 +621,9 @@ export class DualBrain {
           for (const name of reviews.registerExecutor(scope, agent, task)) mounted.add(name);
           scope.systemPrompt.section({ name: 'soyo:review-admission-duty', order: 109, interpolate: false, text: REVIEW_DUTY });
         }
-      scope.tools.presentAs('native');
       scope.tools.guard(exec => mounted.has(exec.name) && this.runs.get(exec.agent.id) === task.id
          ? this.executionFor(task).guard?.(exec, task) : 'ACTION_DUTY: no active immutable execution grant');
-      scope.on('system-prompt/assemble', async (_assembly, { agent: current }, next) => {
-        const assembly = await next();
-        return current?.id === agent.id && Array.isArray(assembly.tools)
-          ? { ...assembly, tools: assembly.tools.filter(tool => mounted.has(tool.name)) } : assembly;
-      });
+      selectNativeToolView(scope, agent, () => mounted);
       scope.systemPrompt.suppressRuntimeContext();
       if (task.purpose === 'cognition') scope.systemPrompt.section({ name: 'soyo:cognition-expiry', order: 107, interpolate: false,
         text: 'inactive 只含已撤回/遗忘/过期条目的标识和版本，不给出旧正文。withdrawn/forgotten 不能自动恢复；expired 只有本批存在新的真实来源时可带该 expected_revision 重建，不沿用已过期旧正文。role_sources是宿主核对过的角色自己真实表达（native call/seq），不是QQ用户情绪；记录角色自身emotion/self必须引用role_sources id与关联source_seq。没有角色来源就不要替角色编感受。带role_sources的emotion跨公开场景只投影原角色的枚举tone与衰减强度，不携带body/原群人名/原话，不授任何能力。' });

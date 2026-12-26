@@ -105,18 +105,26 @@ def attribution(db, memory):
 
 
 def shared_affect(db, now):
-    rows = db.execute("SELECT r.body,r.created_at,c.id FROM cognition c JOIN cognition_role_sources e "
+    if __package__:
+        from .native_cognition import source_rows
+    else:
+        from native_cognition import source_rows
+    rows = db.execute("SELECT r.body,r.created_at,c.id,c.scope,c.sources FROM cognition c JOIN cognition_role_sources e "
                       "ON e.memory_id=c.id AND e.revision=c.revision JOIN role_reflections r "
                       "ON EXISTS(SELECT 1 FROM json_each(e.refs) WHERE value=r.id) "
                       "WHERE c.kind='emotion' AND c.status='promoted' AND c.scope LIKE 'qq-group-%' "
                       "AND (c.expires_at=0 OR c.expires_at>?) AND r.route=c.scope AND r.created_at BETWEEN ? AND ? "
-                      "ORDER BY r.created_at DESC,r.id LIMIT 24", (now, now-7200, now)).fetchall()
+                      "ORDER BY r.created_at DESC,r.id", (now, now-7200, now))
     for row in rows:
         value = json.loads(row['body'])
         if value.get('feeling') not in TONES:
             continue
         intensity = value['intensity'] * math.pow(.5, max(0, now-row['created_at']) / 1800)
         if intensity < .02:
+            continue
+        try:
+            source_rows(db, row['scope'], json.loads(row['sources']))
+        except (ValueError, KeyError, TypeError):
             continue
         return {'tone': value['feeling'], 'intensity': round(intensity, 4), 'age_minutes': round(max(0, now-row['created_at'])/60, 1),
                 'evidence_id': row['id'], 'subject': 'soyo', 'basis': 'public-role-expression-with-applied-cognition',

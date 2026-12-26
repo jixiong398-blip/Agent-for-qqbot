@@ -9,6 +9,7 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials';
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
 import { HOST_TOOL_NAMES } from './role-runtime.mjs';
 import { mountNativeHostTools } from './native-host-tools.mjs';
+import { selectNativeToolView } from './native-tool-view.mjs';
 import { PERSONA_PREFIX_SECTION } from '@deepseek-ai/dsh-system-prompt';
 import { openPrivate, syncDirectory } from './platform.mjs';
 
@@ -77,16 +78,9 @@ async function consultOne(ctx, config, question, parent, signal, state) {
       const setup = async (scope, agent) => {
         scope.tools.restrict({ allow: [] });
         await mountNativeHostTools(scope, agent);
-        scope.tools.presentAs('native');
+        selectNativeToolView(scope, agent, () => HOST_TOOL_NAMES);
         scope.tools.guard(exec => HOST_TOOL_NAMES.has(exec.name)
           ? undefined : 'GPT consultation may use only the shared native Host tools');
-        scope.on('system-prompt/assemble', async (_assembly, { agent: assembledAgent }, next) => {
-          const assembly = await next();
-          if (assembledAgent?.id !== agent.id || !Array.isArray(assembly.tools)) return assembly;
-          // Inherited global declarations (e.g. Schedule) are not executable
-          // under the guard. Do not advertise capabilities GPT cannot use.
-          return { ...assembly, tools: assembly.tools.filter(tool => HOST_TOOL_NAMES.has(tool.name)) };
-        });
         scope.systemPrompt.suppressRuntimeContext();
         scope.on('agent/pre-step', (payload, next) => payload.messages.some(message => message.source?.rpcId) ? Promise.resolve({ kind: 'reject' }) : next());
         scope.systemPrompt.section({ name: PERSONA_PREFIX_SECTION, order: scope.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'), interpolate: false,

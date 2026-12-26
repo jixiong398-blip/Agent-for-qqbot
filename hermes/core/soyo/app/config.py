@@ -28,7 +28,8 @@ NATIVE_OPTIONS = {"max_media_bytes", "media_cache_max_items", "chunk_delay_secon
     "cognition_start_seq", "note_quotas", "auto_approve_admin_invites",
     "cognition_anchor_reset_ms", "memory_surface_budget_chars", "action_instruction_file",
     "action_agent_preset", "action_workdir", "qq_media_window_seconds",
-    "qq_media_max_images", "qq_recent_message_limit", "qq_scene_session_epochs", "qq_scene_recovery_reasons"}
+    "qq_media_max_images", "qq_recent_message_limit", "qq_scene_session_epochs", "qq_scene_recovery_reasons",
+    "qq_social_group_ids", "qq_social_call_names"}
 
 
 def project_root():
@@ -394,6 +395,15 @@ def validate(config, *, ready=False):
     options = config.get("native_options", {})
     if not isinstance(options, dict) or set(options) - NATIVE_OPTIONS:
         raise ValueError("Unsupported native_options; runtime identity/keys cannot be overridden")
+    social_groups = options.get("qq_social_group_ids", [])
+    if (not isinstance(social_groups, list) or len(social_groups) > 32
+            or any(not re.fullmatch(r"[1-9][0-9]{0,19}", str(value)) for value in social_groups)
+            or len(set(map(str, social_groups))) != len(social_groups)):
+        raise ValueError("qq_social_group_ids requires distinct QQ group identifiers")
+    call_names = options.get("qq_social_call_names", [])
+    if (not isinstance(call_names, list) or len(call_names) > 8
+            or any(not isinstance(name, str) or not re.fullmatch(r"[^\s\x00-\x1f]{1,24}", name) for name in call_names)):
+        raise ValueError("qq_social_call_names requires short, non-empty names")
     for key in ("qq_scene_session_epochs", "qq_scene_recovery_reasons"):
         value = options.get(key, {})
         if not isinstance(value, dict) or len(value) > 1000:

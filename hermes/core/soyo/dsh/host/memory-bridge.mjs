@@ -4,10 +4,26 @@
 import { spawn } from 'node:child_process';
 import { workerEnvironment } from './platform.mjs';
 export class MemoryBridge {
-  constructor(configFile, config) { Object.assign(this, { configFile, config }); this.queue = []; this.nextId = 0; }
+  constructor(configFile, config) {
+    Object.assign(this, { configFile, config });
+    this.queue = []; this.nextId = 0;
+    // A memory request is a full scene-context build over the whole corpus.
+    // 15s was a fixed guess that a busy group eventually outgrew: the request
+    // was killed mid-flight, the turn failed with NATIVE_BOUNDARY_ERROR, and
+    // the reply was never produced.  The threshold is now deployment-tunable so
+    // it can follow corpus growth instead of requiring a code change, but it
+    // stays a hard bound on a worker that would otherwise hang forever.
+    const configured = Number(config?.memory_worker_timeout_ms);
+    this.timeoutMs = Number.isFinite(configured) && configured >= 1000 ? Math.min(configured, 300000) : 60000;
+    const slow = Number(config?.memory_slow_log_ms);
+    this.slowLogMs = Number.isFinite(slow) && slow >= 100 ? slow : 2000;
+  }
   call(args, signal) {
     if (this.closed || this.queue.length >= 256) return Promise.reject(Error('Memory worker queue unavailable'));
-    return new Promise((resolve, reject) => { this.queue.push({ id: ++this.nextId, args, signal, resolve, reject }); this.pump(); });
+    return new Promise((resolve, reject) => {
+      this.queue.push({ id: ++this.nextId, args, signal, resolve, reject, queuedAt: performance.now() });
+      this.pump();
+    });
   }
   start() {
     const child = spawn(this.config.python, ['-B', this.config.memory_script, this.configFile, '--stream'], {
@@ -24,7 +40,13 @@ export class MemoryBridge {
           const reply = JSON.parse(line), current = this.current;
           if (!current || reply.id !== current.id) { child.kill(); return; }
           this.current = null; clearTimeout(current.timer); current.signal?.removeEventListener('abort', current.abort);
-          if (reply.error) current.reject(Error('Memory operation failed: ' + reply.error)); else current.resolve(reply.result);
+          if (reply.error) current.reject(Error('Memory operation failed: ' + reply.error)); else {
+            const elapsed = performance.now() - current.started;
+            const queued = current.started - current.queuedAt;
+            if (elapsed + queued > this.slowLogMs) console.warn('[soyo-memory] slow action=%s route=%s ms=%d queue_ms=%d',
+              current.args?.action, current.args?.route_id, Math.round(elapsed), Math.round(queued));
+            current.resolve(reply.result);
+          }
           this.pump();
         } catch { child.kill(); }
       }
@@ -43,8 +65,9 @@ export class MemoryBridge {
     while ((current = this.queue.shift())) {
       if (current.signal?.aborted) { current.reject(current.signal.reason ?? Error('Aborted')); continue; }
       if (!this.child) this.start(); this.current = current;
+      current.started = performance.now();
       current.abort = () => this.child?.kill(); current.signal?.addEventListener('abort', current.abort, { once: true });
-      current.timer = setTimeout(() => this.child?.kill(), 15000);
+      current.timer = setTimeout(() => this.child?.kill(), this.timeoutMs);
       this.child.stdin.write(JSON.stringify({ id: current.id, args: current.args }) + '\n'); break;
     }
   }

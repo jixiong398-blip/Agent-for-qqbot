@@ -6,7 +6,7 @@ import pytest
 
 from soyo.qq import (CatchupPolicy, CatchupRunner, ChannelConfig, ChannelRoute, HistoryPage,
                      InboundEnvelope, OutboxClaim, PortResult, SeenLRU, SoyoQQChannel)
-from soyo.qq.runtime import FIXED_SL_REPLY, is_fixed_sl_event
+from soyo.qq.runtime import FIXED_SL_REPLY, FIXED_SL_REPLY_ENABLED, handle_fixed_sl, is_fixed_sl_event
 
 
 ROUTE = ChannelRoute("fixture-group", "group", "123456", "900001", frozenset({"100001"}))
@@ -39,6 +39,23 @@ def test_fixed_sl_spool_is_skipped_by_model_submit(tmp_path):
         assert channel.submit_pending_inbound(ports, skip=is_fixed_sl_event) == 0
         assert channel.journal.spool_list("inbound")
     assert not ports.events
+
+
+def test_fixed_sl_reply_is_disabled_and_consumed_without_send(tmp_path):
+    class NoSend:
+        def send_fixed_sl_reply(self, group_id):
+            raise AssertionError("fixed #sl reply must stay disabled")
+
+    envelope = InboundEnvelope(
+        route_id=ROUTE.route_id, account_id=ROUTE.account_id, message_type="group",
+        target_id=ROUTE.target_id, sender_id="100001", event_id="sl-disabled", text="#sl",
+    )
+    assert FIXED_SL_REPLY_ENABLED is False
+    assert is_fixed_sl_event(envelope)
+    with _channel(tmp_path) as channel:
+        handle_fixed_sl(None, channel, NoSend(), envelope)
+        journal = (channel.journal.journal_root / "fixed_sl_disabled.jsonl").read_text()
+        assert "sl-disabled" in journal
 
 
 def _claim(**extra):
@@ -157,6 +174,9 @@ def test_group_ambient_history_and_reply_are_local_only_but_live_self_at_submits
     ports = Ports()
     events = [
         {**_event(), "message_id": "plain", "message": [{"type": "text", "data": {"text": "ambient"}}]},
+        {**_event(), "message_id": "called", "message": [{"type": "text", "data": {"text": "Bot 在吗 @900001"}}]},
+        {**_event(), "message_id": "other", "message": [{"type": "at", "data": {"qq": "100002"}},
+                                                       {"type": "text", "data": {"text": "hello"}}]},
         {**_event(), "message_id": "all", "message": [{"type": "at", "data": {"qq": "all"}},
                                                     {"type": "text", "data": {"text": "announcement"}}]},
         {**_event(), "message_id": "reply", "message": [{"type": "reply", "data": {"id": "42"}}]},
@@ -175,6 +195,29 @@ def test_group_ambient_history_and_reply_are_local_only_but_live_self_at_submits
         assert channel.submit_pending_inbound(ports) == 0
         assert channel.ingest_onebot_event(events[0]).reason == "duplicate_durable"
     assert [item["event_id"] for item in ports.events] == ["message-1"]
+
+
+def test_social_group_posts_fresh_plain_input_and_settles_host_silence(tmp_path):
+    class QuietHost(Ports):
+        def post_event(self, envelope):
+            self.events.append(envelope)
+            return PortResult("context_only", payload={"reason": "no_group_wake"})
+
+    ports = QuietHost()
+    config = ChannelConfig(ROUTE.account_id, social_group_ids=(ROUTE.target_id,))
+    plain = {**_event(), "message_id": "plain", "message": [{"type": "text", "data": {"text": "ambient"}}]}
+    announcement = {**plain, "message_id": "all", "message": [
+        {"type": "at", "data": {"qq": "all"}}, *plain["message"],
+    ]}
+    with SoyoQQChannel(config=config, routes=[ROUTE], data_root=tmp_path) as channel:
+        assert channel.ingest_onebot_event(plain).accepted
+        assert channel.ingest_onebot_event(announcement).accepted
+        assert channel.ingest_onebot_event({**_event(), "message_id": "history"}, historical=True).accepted
+        recorded = []
+        assert channel.submit_pending_inbound(ports, record_fn=recorded.append) == 0
+        assert [item["event_id"] for item in recorded] == ["plain", "all", "history"]
+        assert [item["event_id"] for item in ports.events] == ["plain"]
+        assert not channel.journal.spool_list("inbound")
 
 
 def test_local_context_write_failure_never_loses_or_posts_the_passive_event(tmp_path, monkeypatch):

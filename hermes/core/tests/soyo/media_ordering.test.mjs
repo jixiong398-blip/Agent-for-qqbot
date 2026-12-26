@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   orderSceneMedia, describeMediaSources, mediaNoteFor,
-  DEFAULT_MEDIA_LIMIT, DEFAULT_MEDIA_WINDOW_SECONDS,
+  DEFAULT_MEDIA_LIMIT, DEFAULT_MEDIA_WINDOW_SECONDS, MEDIA_SOURCE,
 } from '../../soyo/dsh/host/scene-media.mjs';
 
 const image = ref => ({ kind: 'image', ref, metadata: {} });
@@ -55,6 +55,53 @@ test('recent pictures are newest-first, not oldest-first', () => {
     'the most recent picture must be nearest, so "the last image" is unambiguous');
 });
 
+test('current and same-batch pictures retain stable within-message order', () => {
+  const current = { event_id: 'cur', occurred_at: 1_000, sender_id: '1', text: '当前',
+    media: [image('cur-1'), image('cur-2')] };
+  const batch = { event_id: 'batch', occurred_at: 1_001, sender_id: '2', text: '同批',
+    media: [image('batch-1'), image('batch-2')] };
+  const { media } = orderSceneMedia({ envelope: envelope(), batchInputs: [current, batch], config: {} });
+  assert.deepEqual(media.map(item => item.ref), ['cur-1', 'cur-2', 'batch-1', 'batch-2']);
+  assert.deepEqual(media.map(item => item.source), [
+    MEDIA_SOURCE.CURRENT, MEDIA_SOURCE.CURRENT, MEDIA_SOURCE.BATCH, MEDIA_SOURCE.BATCH,
+  ]);
+});
+
+test('automatic semantic media candidates never materialize, even without scene pictures', () => {
+  const result = orderSceneMedia({
+    envelope: envelope({ text: '[表情包]', media: [] }),
+    recalled: [{ event_id: 'old-sticker', occurred_at: 10, source: MEDIA_SOURCE.AUTOMATIC_CANDIDATE,
+      candidate_id: 'message:1', candidate_only: true, materialize: false,
+      text: '[表情包]', media: [image('old-sticker.jpg')],
+      media_sources: [{ message_id: 'old-sticker', media_index: 0, kind: 'image' }] }],
+    automaticRecall: true,
+    config: {},
+  });
+  assert.deepEqual(result.media, []);
+  assert.equal(result.media_candidates.length, 1);
+  assert.equal(result.media_candidates[0].candidate_only, true);
+  assert.equal(result.media_candidates[0].materialize, false);
+  assert.equal(result.media_candidates[0].event_id, 'old-sticker');
+});
+
+test('explicit image recall remains attachable alongside suppressed automatic candidates', () => {
+  const result = orderSceneMedia({
+    envelope: envelope({ media: [] }),
+    recalled: [
+      { event_id: 'automatic-old', source: MEDIA_SOURCE.AUTOMATIC_CANDIDATE, candidate_only: true,
+        materialize: false, media: [image('automatic-old.jpg')] },
+      { event_id: 'explicit-old', source: MEDIA_SOURCE.EXPLICIT_RECALL, candidate_only: false,
+        materialize: true, media: [image('explicit-old.jpg')] },
+    ],
+    automaticRecall: true,
+    config: {},
+  });
+  assert.deepEqual(result.media.map(item => item.ref), ['explicit-old.jpg']);
+  assert.equal(result.media[0].source, MEDIA_SOURCE.EXPLICIT_RECALL);
+  assert.equal(result.media_candidates.length, 1);
+  assert.equal(result.media_candidates[0].event_id, 'automatic-old');
+});
+
 test('every attached picture names its source message and time', () => {
   const now = Math.floor(Date.now() / 1000);
   const { media } = orderSceneMedia({
@@ -67,7 +114,9 @@ test('every attached picture names its source message and time', () => {
   const note = describeMediaSources(noted);
   assert.match(note, /#1/);
   assert.match(note, /群主发的板子/);
-  assert.match(note, /更早的消息/, 'a recent picture must not claim to be the current message');
+  assert.match(note, /附近消息图片/, 'a recent picture must not claim to be the current message');
+  assert.match(note, /event_id=a/);
+  assert.match(note, /时间=/);
 });
 
 test('the note tells the model not to treat an older picture as the current topic', () => {

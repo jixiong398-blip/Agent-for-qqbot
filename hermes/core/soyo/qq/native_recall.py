@@ -37,6 +37,15 @@ MAX_CANDIDATES = 48
 
 _WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{1,31}|\d{2,}")
 _CJK_RE = re.compile(r"[\u3400-\u9fff]+")
+# These labels are produced by the QQ media parser.  They identify a media
+# segment, not what the sender meant, and must never become semantic recall
+# terms.  Keep this list deliberately about transport labels; a real sentence
+# containing ordinary words in brackets remains searchable.
+_MEDIA_PLACEHOLDER_RE = re.compile(
+    r"\[(?:表情包|动画表情|图片|语音|音频|视频|文件|合并转发|非文字消息|回复消息)"
+    r"(?:[^\]]*)\]", re.IGNORECASE,
+)
+_MENTION_TOKEN_RE = re.compile(r"@[^\s@]+")
 
 # Candidate source weights affect ordering only.  They do not make a source
 # authoritative over another source, and they are intentionally modest so a
@@ -60,6 +69,13 @@ MAX_GRAPH_EDGES = 24
 def _terms(value: str, limit: int = 32) -> list[str]:
     """Return a small deterministic term set suitable for candidate recall."""
     value = str(value or "").strip().casefold()[:MAX_QUERY_CHARS]
+    # Program-generated attachment labels describe a medium, not its content.
+    # Matching '[表情包]' used to summon unrelated stickers from days ago.
+    value = _MEDIA_PLACEHOLDER_RE.sub(" ", value)
+    # The admitted group text can also contain the bot's transport mention.
+    # It is routing syntax, not a user query.  This makes '@bot [表情包]' a
+    # genuinely empty semantic input rather than a search for 'bot'.
+    value = _MENTION_TOKEN_RE.sub(" ", value)
     if not value:
         return []
     result: list[str] = []
@@ -89,7 +105,8 @@ def _text(value: str, limit: int = MAX_CANDIDATE_CHARS) -> str:
 
 def _excerpt(value, terms):
     text = ' '.join(str(value or '').split())
-    positions = [text.casefold().find(term) for term in terms if term in text.casefold()]
+    folded = text.casefold()
+    positions = [pos for term in terms if (pos := folded.find(term)) >= 0]
     start = max(0, min(positions) - 160) if positions else 0
     return ('…' if start else '') + text[start:start + MAX_CANDIDATE_CHARS - (1 if start else 0)]
 
@@ -168,11 +185,11 @@ def _readable_knowledge(config: dict, domain: str, query: str,
             from ..knowledge import call as knowledge_call
         else:
             from soyo.knowledge import call as knowledge_call
-        observed = knowledge_call(config, {"action": "knowledge_search", "query": query}, authorized=True)
+        observed = knowledge_call(config, {"action": "knowledge_search", "query": query[:200]}, authorized=True)
     except (ImportError, OSError, ValueError):
         return []
     result = []
-    for row in (observed.get("rows") or [])[:20]:
+    for rank, row in enumerate((observed.get("rows") or [])[:20]):
         path = str(row.get("path") or "")[:512]
         excerpt = _text(row.get("excerpt"), 900)
         if not path or not excerpt:
@@ -180,7 +197,7 @@ def _readable_knowledge(config: dict, domain: str, query: str,
         result.append(_candidate(
             "knowledge", "vault:" + path, kind="knowledge", key=path, text=excerpt,
             scope="global" if config.get("knowledge_shared") else domain,
-            relevance=.55 + .45 * min(1.0, len(terms) / 4),
+            relevance=(.55 + .45 * min(1.0, len(terms) / 4)) / (1 + rank * .1),
             provenance="configured-markdown-vault",
             metadata={"path": path, "source": observed.get("source", "configured-markdown-vault"),
                       "scanned_files": observed.get("scanned_files", 0),
@@ -190,9 +207,11 @@ def _readable_knowledge(config: dict, domain: str, query: str,
 
 
 def _cognition_candidate(db, row, routes: list[str], now: float,
-                         excluded_events: set[str], relevance: float,
-                         metadata=None) -> dict | None:
+                          excluded_events: set[str], relevance: float,
+                          metadata=None, terms=()) -> dict | None:
     """Render one already status/TTL-filtered cognition row as a candidate."""
+    if row["kind"] == "episode" and row["content_class"] == "nsfw" and row["scope"].startswith("qq-group-"):
+        return None
     refs = _safe_json(row["sources"], [])
     actual_sources = []
     if refs:
@@ -202,7 +221,7 @@ def _cognition_candidate(db, row, routes: list[str], now: float,
             return None
         if any(source["event_id"] in excluded_events for source in actual_sources):
             return None
-    body = _text(row["body"])
+    body = _excerpt(row["body"], terms)
     provenance = "legacy-import" if str(row["model"] or "").startswith("legacy-import:") else "native-source-bound"
     candidate_source = "episode" if row["kind"] == "episode" else (
         "workflow" if row["kind"] == "workflow" else "cognition")
@@ -219,18 +238,23 @@ def _cognition_candidate(db, row, routes: list[str], now: float,
 
 
 def _readable_cognition(db, config: dict, domain: str, routes: list[str],
-                        terms: list[str], now: float,
-                        excluded_events: set[str]) -> list[dict]:
+                         terms: list[str], now: float,
+                         excluded_events: set[str], person_id: str | None = None, query="") -> list[dict]:
     scopes = _scopes(domain, routes)
+    if person_id:
+        scopes.append("person:" + person_id)
+    scopes = sorted(set(scopes))
     marks = ",".join("?" for _ in scopes)
+    match, ranking, params = _search_sql("key || ' ' || body", terms)
     rows = db.execute(
         "SELECT * FROM cognition WHERE scope IN (" + marks + ") "
         "AND status IN ('candidate','promoted') AND (expires_at=0 OR expires_at>?) "
-        "ORDER BY updated_at DESC,id LIMIT 256", (*scopes, now)).fetchall()
+        "AND NOT (scope LIKE 'qq-group-%' AND kind='episode' AND content_class='nsfw') "
+        + match + " ORDER BY " + ranking + "(key=? COLLATE NOCASE) DESC,updated_at DESC,id LIMIT 256",
+        (*scopes, now, *params, query)).fetchall()
     result = []
     for row in rows:
-        body = _text(row["body"])
-        lexical = _lexical(terms, row["key"], body)
+        lexical = _lexical(terms, row["key"], row["body"])
         # With a real query, cognition must have a lexical foothold.  The
         # model still makes the semantic selection after this candidate gate.
         if terms and lexical <= 0:
@@ -245,10 +269,83 @@ def _readable_cognition(db, config: dict, domain: str, routes: list[str],
         else:
             score = (0.62 * lexical if terms else 0.0) + 0.22 * salience + 0.16 * _recency(row["updated_at"], now)
             metadata = None
-        candidate = _cognition_candidate(db, row, routes, now, excluded_events, score, metadata)
+        if query and row['key'].casefold() == query.casefold():
+            score = 1.0
+        if person_id and row["scope"] == "person:" + person_id:
+            sources = native_cognition.person_sources(db, routes, row, person_id)
+            if not sources or any(source["event_id"] in excluded_events for source in sources):
+                continue
+            candidate = _person_candidate(row, score)
+        else:
+            candidate = _cognition_candidate(db, row, routes, now, excluded_events, score, metadata, terms)
         if candidate:
             result.append(candidate)
     return result
+
+
+def _person_candidate(row, relevance: float) -> dict:
+    """Person facts cross groups without rehydrating their original scene sources."""
+    return _candidate(
+        "cognition", row["id"], kind=row["kind"], key=row["key"], text=row["body"],
+        scope=row["scope"], relevance=relevance, provenance="person-memory",
+        status=row["status"],
+        metadata={"person_memory": True, "visibility": row["visibility"]},
+    )
+
+
+def _anonymize_elsewhere(text: str) -> str:
+    value = str(text or "")
+    value = re.sub(r"@?QQ\d+", "有人", value)
+    value = re.sub(r"@\d+", "有人", value)
+    value = re.sub(r"^\s*[^：\n]{1,24}：", "有人：", value, flags=re.M)
+    value = re.sub(r"\d{6,}", "", value)
+    value = re.sub(r"\s+", " ", value).strip()
+    return value[:800]
+
+
+def _readable_elsewhere_episodes(db, route: str, terms: list[str], now: float,
+                                 mark: bool = True) -> list[dict]:
+    """Anonymous cross-group episodes.  DM/private scopes are never queried."""
+    if not route.startswith("qq-group-") or not terms:
+        return []
+    rows = db.execute(
+        "SELECT id,scope,key,body,sources,salience,updated_at,share_level "
+        "FROM cognition WHERE kind='episode' AND scope LIKE 'qq-group-%' AND scope<>? "
+        "AND status='promoted' AND share_level>=1 AND content_class='normal' "
+        "AND (expires_at=0 OR expires_at>?) ORDER BY updated_at DESC,id LIMIT 128",
+        (route, now)).fetchall()
+    selected = []
+    for row in rows:
+        lexical = _lexical(terms, row["key"], row["body"])
+        if lexical <= 0:
+            continue
+        if db.execute("SELECT 1 FROM episode_surface_log WHERE episode_id=? AND target_route=? "
+                      "AND surfaced_at>?", (row["id"], route, now - 6 * 3600)).fetchone():
+            continue
+        try:
+            native_cognition.source_rows(db, row["scope"], json.loads(row["sources"]))
+        except (ValueError, KeyError, TypeError):
+            continue
+        text = _anonymize_elsewhere(row["body"])
+        if not text:
+            continue
+        score = (0.62 * lexical + 0.22 * max(0.0, min(1.0, float(row["salience"] or 0)))
+                 + 0.16 * _recency(row["updated_at"], now))
+        selected.append(_candidate(
+            "episode", "elsewhere:" + str(row["id"]), kind="episode",
+            text="【别处】" + text, scope="elsewhere", relevance=score,
+            provenance="cross-group-anonymous",
+            metadata={"elsewhere": True, "share_level": int(row["share_level"])},
+        ))
+        if len(selected) >= 2:
+            break
+    if mark:
+        for item in selected:
+            db.execute("INSERT OR REPLACE INTO episode_surface_log(episode_id,target_route,surfaced_at) "
+                       "VALUES(?,?,?)", (item["candidate_id"].removeprefix("elsewhere:"), route, now))
+        if selected:
+            db.commit()
+    return selected
 
 
 def _graph_expand(db, domain: str, routes: list[str], seeds: list[dict],
@@ -303,23 +400,40 @@ def _graph_expand(db, domain: str, routes: list[str], seeds: list[dict],
     return result
 
 
-def _readable_facts(db, domain: str, routes: list[str], terms: list[str], now: float) -> list[dict]:
-    scopes = list(dict.fromkeys([domain, "global", *_scopes(domain, routes)]))
+# Only the latest revision determines whether a remembered fact is still
+# readable. Legacy import ids are not QQ event ids. Owner DMs persist in the
+# owner domain but OneBot withdrawal flags are scoped to the original route.
+VISIBLE_FACT = """NOT EXISTS (
+    SELECT 1 FROM fact_revisions r WHERE r.scope=f.scope AND r.key=f.key
+    AND r.id=(SELECT MAX(v.id) FROM fact_revisions v WHERE v.scope=f.scope AND v.key=f.key)
+    AND ((r.expires_at>0 AND r.expires_at<=?) OR
+         (r.source_event<>'' AND r.source NOT LIKE 'legacy:%' AND EXISTS (
+             SELECT 1 FROM message_flags m WHERE m.flag='recalled' AND m.event_id=r.source_event
+             AND m.route=CASE WHEN f.scope IN ('owner','global') THEN 'qq-private-' || r.source ELSE f.scope END))))"""
+
+
+def _readable_facts(db, domain: str, routes: list[str], terms: list[str], now: float,
+                     person_id: str | None = None, query="") -> list[dict]:
+    scopes = list(dict.fromkeys([domain, "global", *_scopes(domain, routes)]
+                                + ([f"person:{person_id}"] if person_id else [])))
     marks = ",".join("?" for _ in scopes)
+    match, ranking, params = _search_sql("f.key || ' ' || f.value", terms)
     rows = db.execute(
         "SELECT f.scope,f.key,f.value,f.source FROM facts f WHERE f.scope IN (" + marks + ") "
-        "AND NOT EXISTS (SELECT 1 FROM fact_revisions r WHERE r.scope=f.scope AND r.key=f.key "
-        "AND r.id=(SELECT MAX(v.id) FROM fact_revisions v WHERE v.scope=f.scope AND v.key=f.key) "
-        "AND r.expires_at>0 AND r.expires_at<=?) LIMIT 256", (*scopes, now)).fetchall()
+        "AND " + VISIBLE_FACT
+        + match + " ORDER BY " + ranking + "(f.key=? COLLATE NOCASE) DESC,f.scope,f.key LIMIT 256",
+        (*scopes, now, *params, query)).fetchall()
     result = []
     for row in rows:
         lexical = _lexical(terms, row["key"], row["value"])
         if terms and lexical <= 0:
             continue
         score = (0.68 * lexical if terms else 0.0) + 0.32 * SOURCE_WEIGHT["fact"]
+        if query and row['key'].casefold() == query.casefold():
+            score = 1.0
         provenance = "legacy-import" if str(row["source"] or "").startswith("legacy:") else "native-fact"
         result.append(_candidate(
-            "fact", row["scope"] + ":" + row["key"], kind="fact", key=row["key"], text=row["value"],
+            "fact", row["scope"] + ":" + row["key"], kind="fact", key=row["key"], text=_excerpt(row["value"], terms),
             scope=row["scope"], relevance=score, provenance=provenance,
             metadata={"source": row["source"]},
         ))
@@ -360,15 +474,13 @@ def _readable_turns(db, routes: list[str], terms: list[str], now: float,
     marks = ",".join("?" for _ in routes)
     match, ranking, parameters = _search_sql('content', terms)
     rows = db.execute(
-        "SELECT id,route,role,sender,event_id,content,occurred_at FROM turns WHERE route IN (" + marks + ") "
+        "SELECT id,route,role,sender,event_id,content,occurred_at FROM turns t WHERE route IN (" + marks + ") "
+        "AND NOT EXISTS (SELECT 1 FROM message_flags m WHERE m.route=t.route AND m.flag='recalled' "
+        "AND m.event_id IN (t.event_id,t.platform_message_id)) "
         + match + " ORDER BY " + ranking + "occurred_at DESC,id DESC LIMIT 128", (*routes, *parameters)).fetchall()
     result = []
     for row in rows:
         if str(row["event_id"] or "") in excluded_events:
-            continue
-        recalled = db.execute("SELECT 1 FROM message_flags WHERE route=? AND event_id=? AND flag='recalled'",
-                              (row["route"], row["event_id"])).fetchone()
-        if recalled:
             continue
         lexical = _lexical(terms, row["content"])
         if terms and lexical <= 0:
@@ -385,13 +497,27 @@ def _readable_turns(db, routes: list[str], terms: list[str], now: float,
 def _readable_corpus(db, routes: list[str], terms: list[str], now: float,
                       excluded_events: set[str]) -> list[dict]:
     marks = ",".join("?" for _ in routes)
-    match, ranking, parameters = _search_sql("COALESCE(json_extract(body,'$.text'),'')", terms)
-    rows = db.execute(
-        "SELECT seq,route,body FROM messages WHERE route IN (" + marks + ") "
-        "AND COALESCE(json_extract(body,'$.historical'),0)=0 "
-        + match + " ORDER BY " + ranking + "seq DESC LIMIT 256", (*routes, *parameters)).fetchall()
+    # `messages.text` is materialized at insert/migration time.  The CASE is a
+    # safety net for direct test/import inserts that only carry body JSON.
+    searchable = "CASE WHEN text='' THEN COALESCE(json_extract(body,'$.text'),'') ELSE text END"
+    match, ranking, parameters = _search_sql('searchable', terms, normalized=True)
+    # Normalize each scoped message once instead of repeating lower() and the
+    # JSON fallback for every search term in both the filter and the rank.
+    # Read full bodies only for the bounded candidate window.
+    seqs = [row[0] for row in db.execute(
+        "WITH scoped AS MATERIALIZED (SELECT seq,lower(" + searchable + ") AS searchable "
+        "FROM messages WHERE route IN (" + marks + ") AND historical=0) "
+        "SELECT seq FROM scoped WHERE 1 "
+        + match + " ORDER BY " + ranking + "seq DESC LIMIT 256", (*routes, *parameters)).fetchall()]
+    if not seqs:
+        return []
+    details = {row["seq"]: row for row in db.execute(
+        "SELECT seq,route,body FROM messages WHERE seq IN (" + ",".join("?" for _ in seqs) + ")", seqs)}
     result = []
-    for row in rows:
+    for seq in seqs:
+        row = details.get(seq)
+        if row is None:
+            continue
         try:
             value = json.loads(row["body"])
         except (TypeError, ValueError):
@@ -420,7 +546,7 @@ def _readable_corpus(db, routes: list[str], terms: list[str], now: float,
     return result
 
 
-def _search_sql(column, terms):
+def _search_sql(column, terms, *, normalized=False):
     """Filter/rank the scoped corpus BEFORE bounding the returned row pool.
 
     SQL fragments come only from the two fixed callers; all query text is bound.
@@ -428,7 +554,8 @@ def _search_sql(column, terms):
     """
     if not terms:
         return '', '', []
-    predicates = [f'instr(lower({column}),?)>0' for _ in terms]
+    haystack = column if normalized else f'lower({column})'
+    predicates = [f'instr({haystack},?)>0' for _ in terms]
     match = ' AND (' + ' OR '.join(predicates) + ')'
     score = '+'.join('CASE WHEN ' + predicate + ' THEN 1 ELSE 0 END' for predicate in predicates)
     return match, '(' + score + ') DESC,', [*terms, *terms]
@@ -441,9 +568,44 @@ def media_descriptors(envelope):
             if isinstance(item, dict) and item.get('kind') in {'image', 'mface'}][:4]
 
 
-def media_sources(db, routes, *, message_id='', query='', source_seqs=()):
+def _media_candidate(item: dict) -> dict | None:
+    """Render automatic media recall as metadata, never as materializable media."""
+    descriptors = item.get('media_sources') if isinstance(item.get('media_sources'), list) else []
+    if not descriptors:
+        return None
+    metadata = item.get('metadata') if isinstance(item.get('metadata'), dict) else {}
+    events = [str(value)[:180] for value in item.get('source_events', []) if value]
+    events = list(dict.fromkeys(events or [str(row.get('message_id') or '')[:180] for row in descriptors if row.get('message_id')]))
+    return {
+        'candidate_id': str(item.get('candidate_id') or '')[:180],
+        'source': 'automatic_candidate',
+        'candidate_only': True,
+        'materialize': False,
+        'event_ids': events[:8],
+        'occurred_at': metadata.get('occurred_at'),
+        'sender_id': metadata.get('sender'),
+        'text': _text(item.get('text'), 700),
+        'media_sources': [
+            {'message_id': str(row.get('message_id') or '')[:180],
+             'media_index': row.get('media_index'), 'kind': str(row.get('kind') or '')[:32]}
+            for row in descriptors[:4] if isinstance(row, dict)
+        ],
+    }
+
+
+def media_sources(db, routes, *, message_id='', query='', source_seqs=(), materialize=False):
+    """Return either explicit image sources or automatic candidate metadata.
+
+    ``message_id`` and ``query`` are the explicit ``soyo_recall_images``
+    contract and return bounded, scene-checked ``media`` rows.  ``source_seqs``
+    is used by automatic semantic context and is fail-closed by default: it
+    returns only prompt-safe ``media_sources`` descriptors and never the media
+    payload.  A future caller may set ``materialize=True`` only after an
+    explicit user/tool decision for those source sequences.
+    """
     marks = ','.join('?' for _ in routes)
     clause, ranking, parameters = '', '', []
+    explicit = bool(message_id or query.strip())
     if message_id:
         clause = " AND json_extract(body,'$.event_id')=?"
         parameters = [str(message_id)[:160]]
@@ -460,7 +622,7 @@ def media_sources(db, routes, *, message_id='', query='', source_seqs=()):
     else:
         return []
     ranking = ranking if query.strip() and not message_id and not source_seqs else ''
-    rows = db.execute("SELECT route,body FROM messages WHERE route IN (" + marks + ") "
+    rows = db.execute("SELECT seq,route,body FROM messages WHERE route IN (" + marks + ") "
         "AND COALESCE(json_extract(body,'$.historical'),0)=0 AND json_array_length(json_extract(body,'$.media'))>0 "
         + clause + ' ORDER BY ' + ranking + 'seq DESC LIMIT 12', (*routes, *parameters)).fetchall()
     result = []
@@ -470,7 +632,29 @@ def media_sources(db, routes, *, message_id='', query='', source_seqs=()):
             "SELECT 1 FROM message_flags WHERE route=? AND event_id=? AND flag='recalled'",
             (row['route'], str(value.get('event_id') or ''))).fetchone():
             continue
-        result.append({key: value.get(key) for key in ('route_id','event_id','sender_id','text','occurred_at','media')})
+        base = {key: value.get(key) for key in ('route_id', 'event_id', 'sender_id', 'text', 'occurred_at')}
+        if explicit or materialize:
+            # Explicit recall is the only path that hands the Host original
+            # media references for materialization.  Mark it so the ordering
+            # layer can distinguish it from automatic context rows.
+            base.update({
+                'source': 'explicit_recall',
+                'materialize': True,
+                'candidate_only': False,
+                'media': value.get('media') or [],
+            })
+        else:
+            # Automatic semantic recall is metadata only.  The Host may show
+            # this in a candidate panel or ask the model to choose it, but it
+            # cannot accidentally attach the old image to the current turn.
+            base.update({
+                'source': 'automatic_candidate',
+                'materialize': False,
+                'candidate_only': True,
+                'candidate_id': 'message:' + str(row['seq']),
+                'media_sources': media_descriptors(value),
+            })
+        result.append(base)
         if len(result) >= 4:
             break
     return result
@@ -490,7 +674,8 @@ def _dedupe(candidates: list[dict]) -> list[dict]:
 
 
 def collect(db, config: dict, route: str, query: str = "", now: float | None = None,
-            *, budget_chars: int | None = None, excluded_events=None) -> dict:
+            *, budget_chars: int | None = None, excluded_events=None,
+            person_id: str | None = None, mark_elsewhere: bool = True) -> dict:
     """Collect a bounded, scope-filtered candidate set for one QQ turn."""
     now = time.time() if now is None else now
     budget = max(MIN_SURFACE_BUDGET, min(MAX_SURFACE_BUDGET, int(
@@ -504,15 +689,33 @@ def collect(db, config: dict, route: str, query: str = "", now: float | None = N
     # caller separately; semantic candidates require an actual query foothold.
     if not terms:
         return {"query": query, "terms": [], "domain": domain, "routes": routes,
-                "candidates": [], "candidate_count": 0, "available_candidates": 0,
-                "budget_chars": budget, "used_chars": 0, "truncated": False}
+                "candidates": [], "media_candidates": [], "candidate_count": 0, "available_candidates": 0,
+                "budget_chars": budget, "used_chars": 0, "truncated": False, "budget_exhausted": False}
+    started = time.monotonic()
+    time_budget = max(0.05, float(config.get("memory_surface_time_budget_ms", 1800)) / 1000.0)
+    exhausted = False
+
+    def room() -> bool:
+        nonlocal exhausted
+        if time.monotonic() - started < time_budget:
+            return True
+        exhausted = True
+        return False
+
     candidates = []
-    candidates += _readable_cognition(db, config, domain, routes, terms, now, excluded_events)
-    candidates += _readable_facts(db, domain, routes, terms, now)
+    candidates += _readable_cognition(db, config, domain, routes, terms, now, excluded_events, person_id, query.strip())
+    candidates += _readable_facts(db, domain, routes, terms, now, person_id, query.strip())
     candidates += _readable_summaries(db, domain, routes, terms, now, excluded_events)
     candidates += _readable_knowledge(config, domain, query, terms)
-    candidates += _readable_turns(db, routes, terms, now, excluded_events)
-    candidates += _readable_corpus(db, routes, terms, now, excluded_events)
+    # Historical corpus/turn search is the expensive tail.  Facts, source-bound
+    # cognition, summaries and knowledge always run; the bounded tail degrades
+    # first when a cold cache or a huge scene would push a turn past budget.
+    if room():
+        candidates += _readable_turns(db, routes, terms, now, excluded_events)
+    if room():
+        candidates += _readable_corpus(db, routes, terms, now, excluded_events)
+    if room():
+        candidates += _readable_elsewhere_episodes(db, route, terms, now, mark_elsewhere)
     candidates = _dedupe(candidates)
     seeds = list(candidates)
     candidates += _graph_expand(db, domain, routes, seeds, now, excluded_events)
@@ -554,8 +757,11 @@ def collect(db, config: dict, route: str, query: str = "", now: float | None = N
     available = sum(min(SOURCE_LIMIT[source], len(grouped.get(source, []))) for source in SOURCE_ORDER)
     return {"query": query, "terms": terms, "domain": domain, "routes": routes,
             "candidates": selected, "candidate_count": len(selected),
+            "media_candidates": [candidate for item in selected
+                                 if (candidate := _media_candidate(item)) is not None],
             "available_candidates": available, "budget_chars": budget,
-            "used_chars": used, "truncated": available > len(selected)}
+            "used_chars": used, "truncated": available > len(selected),
+            "budget_exhausted": exhausted}
 
 
 def _clip(value, limit):
@@ -603,6 +809,7 @@ def build_surface(recall: dict, *, recent=None, assistant_recent=None,
         "query": recall.get("query", ""),
         "domain": recall.get("domain"),
         "candidates": [],
+        "media_candidates": [],
         "recent": [],
         "assistant_recent": [],
         "reply_context": _clip(reply_context or {"state": "not_requested"}, 1800),
@@ -627,13 +834,13 @@ def build_surface(recall: dict, *, recent=None, assistant_recent=None,
         compact["content"] = _text(compact.get("content"), ASSISTANT_ITEM_CHARS)
         result["assistant_recent"].append(compact)
 
-    def encoded_len():
-        return len(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    def encoded_len(value):
+        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
     def fold_oldest(key, text_key, digest_key):
         """Fold the oldest rows into a digest instead of deleting them silently."""
         digest = {"omitted": 0, "preview": []}
-        while len(result[key]) > 1 and encoded_len() > surface_budget:
+        while len(result[key]) > 1 and encoded_len(result) > surface_budget:
             oldest = result[key].pop(0)
             digest["omitted"] += 1
             if len(digest["preview"]) < 8:
@@ -644,6 +851,7 @@ def build_surface(recall: dict, *, recent=None, assistant_recent=None,
             result["truncated"] = True
 
     fold_oldest("recent", "text", "recent_digest")
+    surface_size = encoded_len(result)
     # Add candidates only while the serialized prompt surface remains within
     # the hard budget.  This measures the actual JSON representation rather
     # than an optimistic text-only estimate, so metadata cannot silently make
@@ -654,19 +862,26 @@ def build_surface(recall: dict, *, recent=None, assistant_recent=None,
         # the same corpus event a second time under another source label.
         if item.get("source") == "corpus" and recent_events.intersection(item.get("source_events", [])):
             continue
-        result["candidates"].append(_surface_candidate(item))
-        if encoded_len() > surface_budget:
-            result["candidates"].pop()
+        candidate = _surface_candidate(item)
+        media_candidate = _media_candidate(item)
+        candidate_size = encoded_len(candidate) + bool(result["candidates"])
+        if media_candidate:
+            candidate_size += encoded_len(media_candidate) + bool(result["media_candidates"])
+        if surface_size + candidate_size > surface_budget:
             result["truncated"] = True
             break
+        result["candidates"].append(candidate)
+        if media_candidate:
+            result["media_candidates"].append(media_candidate)
+        surface_size += candidate_size
 
     fold_oldest("assistant_recent", "content", "assistant_digest")
     # Last resort: shed re-fetchable semantic candidates, then fixed background
     # fields.  The raw recent window keeps a digest instead of disappearing.
-    while encoded_len() > surface_budget and result["candidates"]:
+    while encoded_len(result) > surface_budget and result["candidates"]:
         result["candidates"].pop()
         result["truncated"] = True
-    if encoded_len() > surface_budget:
+    if encoded_len(result) > surface_budget:
         result["reply_context"] = {"state": "bounded_out"}
         result["commitments"] = []
         result["self_state"] = []
@@ -675,5 +890,5 @@ def build_surface(recall: dict, *, recent=None, assistant_recent=None,
         result["scene_state"] = {}
         result["truncated"] = True
     result["candidate_count"] = len(result["candidates"])
-    result["used_chars"] = encoded_len()
+    result["used_chars"] = encoded_len(result)
     return result

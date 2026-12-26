@@ -5,7 +5,6 @@ const { app, BrowserWindow, screen, ipcMain, Tray, Menu, nativeImage, globalShor
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
-const https = require('https');
 const url = require('url');
 const koffi = require('koffi');
 const { authorized } = require('./control-auth');
@@ -19,7 +18,7 @@ const SC_MOVE = 0xF010;
 const HTCAPTION = 2;
 
 // ─── Constants ──────────────────────────────────────────────────────────────
-let mainWindow = null, settingsWindow = null, downloadWindow = null, httpServer = null, tray = null, hermesWs = null;
+let mainWindow = null, settingsWindow = null, httpServer = null, tray = null, hermesWs = null;
 const HTTP_PORT = Number(process.env.LIVE2D_PORT);
 if (!Number.isInteger(HTTP_PORT) || HTTP_PORT < 1 || HTTP_PORT > 65535 || !process.env.LIVE2D_CONTROL_KEY) {
   throw Error('Start Live2D through the instance launcher (explicit port and control key required)');
@@ -276,23 +275,6 @@ function createSettingsWindow() {
   settingsWindow.setMenu(null);
 }
 
-// ─── Download Window ─────────────────────────────────────────────────────────
-function createDownloadWindow() {
-  if (downloadWindow && !downloadWindow.isDestroyed()) {
-    downloadWindow.focus();
-    return;
-  }
-  downloadWindow = new BrowserWindow({
-    width: 560, height: 700, resizable: true, minWidth: 480, minHeight: 500,
-    frame: false, transparent: true, backgroundColor: '#00000000',
-    parent: mainWindow, modal: false,
-    webPreferences: { nodeIntegration: true, contextIsolation: false, sandbox: false },
-  });
-  downloadWindow.loadFile(path.join(__dirname, 'download.html'));
-  downloadWindow.on('closed', () => { downloadWindow = null; });
-  downloadWindow.setMenu(null);
-}
-
 // ─── Settings IPC (invoke → handle for async support) ────────────────────────
 function settingsView() {
   const config = loadConfig();
@@ -342,134 +324,6 @@ ipcMain.on('get-settings', event => { event.returnValue = settingsView(); });
 ipcMain.on('set-setting', (_event, key, value) => settingsSet(key, value));
 ipcMain.on('reset-settings', settingsReset);
 ipcMain.on('restart-ws', restartBridge);
-
-// ─── Download IPC ────────────────────────────────────────────────────────────
-const roleCatalogue = new Map();
-function safeRoleId(value) { return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,139}$/.test(value); }
-ipcMain.on('download-get-roles', async (e) => {
-  try {
-    const https_mod = require('https');
-    const manifestUrl = process.env.LIVE2D_MANIFEST_URL;
-    const source = new URL(manifestUrl);
-    if (source.protocol !== 'https:' || source.username || source.password || source.search || source.hash) throw Error('Configure a clean HTTPS model manifest URL');
-    const data = await new Promise((resolve, reject) => {
-      https_mod.get(manifestUrl, (res) => {
-        if (res.statusCode !== 200) { res.resume(); reject(Error('Model manifest request failed')); return; }
-        let body = '';
-        res.on('data', c => { body += c; if (Buffer.byteLength(body) > 2 * 1024 * 1024) { res.destroy(); reject(Error('Model manifest too large')); } });
-        res.on('end', () => resolve(body));
-      }).on('error', reject).setTimeout(30000, function () { this.destroy(Error('Model manifest timed out')); });
-    });
-    const manifest = JSON.parse(data.startsWith('\uFEFF') ? data.slice(1) : data);
-    const config = loadConfig();
-    const mainChars = new Set(config.mainCharacters || []);
-    const subChars = new Set(config.subCharacters || []);
-    const modelsDir = MODELS_DIR;
-
-    const roles = (manifest.roles || []).filter(r => safeRoleId(r.id) && /^[a-fA-F0-9]{64}$/.test(r.sha256 || '')).map(r => {
-      const endpoint = new URL(r.url);
-      if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password) throw Error('Unsafe model archive URL');
-      roleCatalogue.set(r.id, r);
-      const parts = r.id.split('_');
-      const char = parts[0];
-      const costume = parts.slice(1).join('_');
-      const category = mainChars.has(char) ? 'main' : subChars.has(char) ? 'sub' : 'other';
-      const installed = fs.existsSync(path.join(modelsDir, char, costume)) &&
-        fs.existsSync(path.join(modelsDir, char, costume)) &&
-        fs.readdirSync(path.join(modelsDir, char, costume)).some(f => f.endsWith('.model3.json'));
-      return {
-        id: r.id, character: char, costume, displayName: r.displayName,
-        url: r.url, sha256: r.sha256, size: r.size, category, installed,
-      };
-    });
-
-    e.returnValue = roles;
-  } catch (err) {
-    console.error('[Live2D] download-get-roles error:', err.message);
-    e.returnValue = { error: err.message };
-  }
-});
-
-ipcMain.on('download-start', async (e, roleId, url) => {
-  try {
-    const role = roleCatalogue.get(roleId);
-    if (!safeRoleId(roleId) || !role || role.url !== url) throw Error('Choose an archive from the current verified manifest');
-    const downloadsDir = path.join(DATA_DIR, 'downloads');
-    if (!fs.existsSync(downloadsDir)) fs.mkdirSync(downloadsDir, { recursive: true });
-    const filePath = path.join(downloadsDir, roleId + '.cvpkg');
-
-    const https_mod = require('https');
-    if (fs.existsSync(filePath)) throw Error('Archive already downloaded; install it or remove it explicitly');
-    const file = fs.createWriteStream(filePath, {flags:'wx', mode:0o600});
-    const hash = require('crypto').createHash('sha256');
-    let downloaded = 0;
-
-    await new Promise((resolve, reject) => {
-      https_mod.get(url, (res) => {
-        if (res.statusCode !== 200) { res.resume(); file.destroy(); reject(Error('Model archive request failed')); return; }
-        const total = parseInt(res.headers['content-length'] || '0');
-        res.on('data', (chunk) => {
-          downloaded += chunk.length;
-          if (downloaded > 256 * 1024 * 1024) { res.destroy(); file.destroy(); reject(Error('Model archive too large')); return; }
-          hash.update(chunk);
-          if (e.sender && !e.sender.isDestroyed()) {
-            e.sender.send('download-progress', { roleId, percent: total > 0 ? Math.round(downloaded / total * 100) : 0, downloaded, total, status: 'downloading' });
-          }
-        });
-        res.pipe(file);
-        file.on('error', reject);
-        res.on('error', reject);
-        file.on('finish', () => { file.close(() => hash.digest('hex') === role.sha256.toLowerCase() ? resolve() : reject(Error('Model archive hash mismatch; do not install'))); });
-      }).on('error', reject).setTimeout(120000, function () { this.destroy(Error('Model download timed out')); });
-    });
-
-    if (e.sender && !e.sender.isDestroyed()) {
-      e.sender.send('download-progress', { roleId, percent: 100, status: 'done', filePath });
-    }
-  } catch (err) {
-    console.error('[Live2D] download-start error:', err.message);
-    if (e.sender && !e.sender.isDestroyed()) {
-      e.sender.send('download-progress', { roleId, percent: 0, status: 'error', error: err.message });
-    }
-  }
-});
-
-ipcMain.on('download-install', async (e, roleId) => {
-  try {
-    if (!safeRoleId(roleId) || !roleCatalogue.has(roleId)) throw Error('Load the model manifest before installation');
-    const parts = roleId.split('_');
-    const character = parts[0];
-    const costume = parts.slice(1).join('_');
-    const cvpkgPath = path.join(DATA_DIR, 'downloads', roleId + '.cvpkg');
-    const outputDir = path.join(MODELS_DIR, character, costume);
-    const decryptScript = process.env.LIVE2D_DECRYPT_SCRIPT;
-    if (!costume || !decryptScript || !process.env.SOYO_PYTHON || fs.existsSync(outputDir)) throw Error('Explicit decryptor required; existing model directories are never overwritten');
-    if (require('crypto').createHash('sha256').update(fs.readFileSync(cvpkgPath)).digest('hex') !== roleCatalogue.get(roleId).sha256.toLowerCase()) throw Error('Archive bytes do not match the manifest');
-
-    if (!fs.existsSync(cvpkgPath)) {
-      if (e.sender) e.sender.send('download-progress', { roleId, status: 'error', error: 'Download file not found' });
-      return;
-    }
-
-    const { execFile } = require('child_process');
-    if (e.sender) e.sender.send('download-progress', { roleId, status: 'installing' });
-
-    await new Promise((resolve, reject) => {
-      execFile(process.env.SOYO_PYTHON, ['-B', decryptScript, '-o', outputDir, cvpkgPath], {timeout:120000, windowsHide:true}, (err, stdout, stderr) => {
-        if (err) reject(new Error(stderr || err.message));
-        else resolve(stdout);
-      });
-    });
-
-    if (e.sender) e.sender.send('download-progress', { roleId, status: 'installed', character, costume });
-    if (tray) tray.setContextMenu(buildTrayMenu());
-    // Notify Hermes
-    if (hermesWs) hermesWs.broadcast({ type: 'modelInstalled', character, costume, roleId });
-  } catch (err) {
-    console.error('[Live2D] download-install error:', err.message);
-    if (e.sender) e.sender.send('download-progress', { roleId, status: 'error', error: err.message });
-  }
-});
 
 // ─── Update Check ────────────────────────────────────────────────────────────
 async function checkForUpdates(silent = true) {
@@ -582,7 +436,7 @@ function buildTrayMenu() {
     { label: `${appState.streamingMode ? '✓ ' : '   '}直播模式`, click: () => { appState.streamingMode = !appState.streamingMode; applyAppState(); saveWindowState({ streamingMode: appState.streamingMode }); if (tray) tray.setContextMenu(buildTrayMenu()); } },
     { type: 'separator' },
     { label: '设置', click: () => createSettingsWindow() },
-    { label: '下载模型', click: () => createDownloadWindow() },
+    { label: '请使用已授权的本地模型', enabled: false },
     { label: '检查更新', click: () => checkForUpdates(false) },
     { type: 'separator' },
     { type: 'separator' },
